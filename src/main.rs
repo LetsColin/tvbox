@@ -25,6 +25,10 @@ const TWITCH_FORMAT: &str = "--ytdl-format=best[height<=1080][fps<=30]/best[heig
 const DISC_DEVICE: &str = "/dev/sr0";
 /// Position der Disc-Kachel auf dem Startbildschirm
 const DISC_APP: usize = 3;
+/// So heißt die Box in der AirPlay-Liste am iPhone
+const AIRPLAY_NAME: &str = "TV-Box";
+/// Wörter, die bei Sprachbefehlen ignoriert werden
+const FILLER: &[&str] = &["bitte", "mal", "doch", "auf", "youtube", "von", "ein", "eine", "einen", "das", "die", "den", "der"];
 
 /// YouTube-Kategorien: (Name im Menü, Suchbegriff)
 const YT_TABS: &[(&str, &str)] = &[
@@ -120,7 +124,7 @@ fn apps() -> Vec<AppInfo> {
         app("Disc", "◎", "Keine Disc eingelegt", 0xffd60a, 0x9a6a00, true),
         app("Filme", "■", "Deine Filme und Serien von Jellyfin", 0x0a84ff, 0x00347a, false),
         app("Radio", "◉", "Tausende Radiosender aus aller Welt", 0xff9f0a, 0xa84300, false),
-        app("AirPlay", "▲", "Dein iPhone auf dem Fernseher", 0x8e8e93, 0x2c2c2e, false),
+        app("AirPlay", "▲", "iPhone: Kontrollzentrum → Bildschirmsynchronisierung → TV-Box", 0x8e8e93, 0x2c2c2e, true),
     ]
 }
 
@@ -526,6 +530,30 @@ fn play_disc(ui: &AppWindow, shared: &Shared) {
 }
 
 // ---------------------------------------------------------------------------
+// AirPlay (UxPlay)
+// ---------------------------------------------------------------------------
+
+/// Hält den AirPlay-Empfänger am Laufen. Sobald das iPhone spiegelt, erscheint das Bild im Vollbild.
+fn run_airplay() {
+    loop {
+        let child = Command::new("uxplay")
+            .args(["-n", AIRPLAY_NAME, "-nh", "-fs", "-vs", "waylandsink", "-as", "alsasink"])
+            .spawn();
+        match child {
+            Ok(mut child) => {
+                let _ = child.wait();
+            }
+            Err(e) => {
+                eprintln!("AirPlay (uxplay) konnte nicht gestartet werden: {e}");
+                return;
+            }
+        }
+        // Abgestürzt oder beendet -> kurz warten und neu starten
+        thread::sleep(Duration::from_secs(3));
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Handy-Fernbedienung
 // ---------------------------------------------------------------------------
 
@@ -536,7 +564,157 @@ fn local_ip() -> Option<String> {
     Some(socket.local_addr().ok()?.ip().to_string())
 }
 
+/// Beendet ein laufendes Video
+fn stop_player(shared: &Shared) {
+    if player_running(&shared.player) {
+        mpv_command(r#"{"command":["quit"]}"#);
+        thread::sleep(Duration::from_millis(300));
+    }
+}
+
+/// Fährt die Laufwerks-Lade aus
+fn eject_disc(shared: &Shared) {
+    stop_player(shared);
+    let _ = Command::new("eject").arg(DISC_DEVICE).spawn();
+}
+
+/// Spielt einen Twitch-Kanal ab
+fn play_twitch(shared: &Shared, channel: &str) {
+    let name = channel.to_lowercase().replace(' ', "");
+    if !name.is_empty() {
+        start_mpv(&shared.player, &[TWITCH_FORMAT.to_string(), format!("https://www.twitch.tv/{name}")]);
+    }
+}
+
+/// Öffnet YouTube und zeigt Suchergebnisse auf dem Fernseher
+fn show_search(shared: &Shared, ui: &slint::Weak<AppWindow>, query: String) {
+    if query.is_empty() {
+        return;
+    }
+    stop_player(shared);
+    let shared = shared.clone();
+    let ui = ui.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(ui) = ui.upgrade() {
+            ui.set_screen(1);
+            ui.set_yt_tab(-1);
+            ui.set_yt_tab_focus(false);
+            let heading = format!("Suche: {query}");
+            load_youtube(&ui, &shared, query, heading);
+        }
+    });
+}
+
+/// Öffnet die YouTube-Startseite (UI-Thread)
+fn open_youtube(ui: &AppWindow, shared: &Shared) {
+    ui.set_screen(1);
+    if shared.yt_items.lock().unwrap().is_empty() {
+        ui.set_yt_tab(0);
+        ui.set_yt_tab_focus(true);
+        load_youtube(ui, shared, YT_TABS[0].1.to_string(), "YouTube".to_string());
+    }
+}
+
+/// Führt etwas im UI-Thread aus (für Befehle von der Fernbedienung)
+fn on_ui(ui: &slint::Weak<AppWindow>, shared: &Shared, f: impl FnOnce(&AppWindow, &Shared) + Send + 'static) {
+    let ui = ui.clone();
+    let shared = shared.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(ui) = ui.upgrade() {
+            f(&ui, &shared);
+        }
+    });
+}
+
+/// Zeigt eine Rückmeldung auf dem Fernseher (über dem Video oder im Menü)
+fn feedback(shared: &Shared, ui: &slint::Weak<AppWindow>, text: &str) {
+    if player_running(&shared.player) {
+        let msg = text.replace('\\', "").replace('"', "'");
+        mpv_command(&format!(r#"{{"command":["show-text","{msg}",3000]}}"#));
+    } else {
+        let text = text.to_string();
+        on_ui(ui, shared, move |ui, _| show_toast(ui, &text));
+    }
+}
+
+/// Versteht einfache Sprachbefehle (vom Diktieren am iPhone) und gibt zurück, was erkannt wurde
+fn handle_voice(input: &str, shared: &Shared, ui: &slint::Weak<AppWindow>) -> String {
+    let text = input
+        .to_lowercase()
+        .replace(['.', '!', '?', ',', '„', '“', '"'], " ");
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let full = words.join(" ");
+    let first = words.first().copied().unwrap_or("");
+    // Alles nach dem ersten Wort, ohne Füllwörter
+    let rest: String = words
+        .iter()
+        .skip(1)
+        .copied()
+        .filter(|w| !FILLER.contains(w))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let has = |w: &str| words.iter().any(|x| *x == w);
+
+    let answer: String = if full.is_empty() {
+        "Nichts verstanden".to_string()
+    } else if has("pause") || has("pausieren") || has("anhalten") {
+        mpv_command(r#"{"command":["set_property","pause",true]}"#);
+        "Pause".to_string()
+    } else if has("weiter") || has("fortsetzen") {
+        mpv_command(r#"{"command":["set_property","pause",false]}"#);
+        "Weiter".to_string()
+    } else if has("lauter") {
+        mpv_command(r#"{"command":["add","volume",10]}"#);
+        "Lauter".to_string()
+    } else if has("leiser") {
+        mpv_command(r#"{"command":["add","volume",-10]}"#);
+        "Leiser".to_string()
+    } else if has("auswerfen") {
+        eject_disc(shared);
+        "Disc wird ausgeworfen".to_string()
+    } else if has("stopp") || has("stop") || has("beenden") || has("startseite") || has("home") || has("menü") || has("zurück") {
+        stop_player(shared);
+        on_ui(ui, shared, |ui, _| ui.set_screen(0));
+        "Zurück zum Startbildschirm".to_string()
+    } else if first == "twitch" && !rest.is_empty() {
+        play_twitch(shared, &rest);
+        format!("Twitch: {rest}")
+    } else if full == "twitch" || full == "öffne twitch" {
+        stop_player(shared);
+        on_ui(ui, shared, |ui, shared| {
+            ui.set_screen(2);
+            load_twitch(ui, shared);
+        });
+        "Twitch wird geöffnet".to_string()
+    } else if full == "youtube" || full == "öffne youtube" {
+        stop_player(shared);
+        on_ui(ui, shared, |ui, shared| open_youtube(ui, shared));
+        "YouTube wird geöffnet".to_string()
+    } else if has("disc") || has("dvd") || has("cd") || has("blu-ray") || has("bluray") {
+        stop_player(shared);
+        on_ui(ui, shared, |ui, shared| play_disc(ui, shared));
+        "Disc wird abgespielt".to_string()
+    } else if matches!(first, "such" | "suche" | "zeig" | "zeige" | "finde") && !rest.is_empty() {
+        show_search(shared, ui, rest.clone());
+        format!("Suche: {rest}")
+    } else if matches!(first, "spiel" | "spiele" | "play" | "starte" | "start" | "hör" | "höre") && !rest.is_empty() {
+        start_mpv(&shared.player, &[format!("ytdl://ytsearch:{rest}")]);
+        format!("Spiele: {rest}")
+    } else {
+        // Alles andere: als YouTube-Suche behandeln
+        show_search(shared, ui, full.clone());
+        format!("Suche: {full}")
+    };
+
+    feedback(shared, ui, &answer);
+    answer
+}
+
 fn handle_key(key: &str, shared: &Shared, ui: &slint::Weak<AppWindow>) {
+    if key == "eject" {
+        eject_disc(shared);
+        return;
+    }
     if player_running(&shared.player) {
         // Ein Video läuft -> Tasten steuern den Player
         let cmd = match key {
@@ -594,30 +772,18 @@ fn run_remote_server(shared: Shared, ui: slint::Weak<AppWindow>) {
         } else if is_post && url == "/search" {
             // YouTube-Suche: Ergebnisse im Menü anzeigen
             let query = read_body(&mut request);
-            if !query.is_empty() {
-                if player_running(&shared.player) {
-                    mpv_command(r#"{"command":["quit"]}"#);
-                }
-                let shared = shared.clone();
-                let ui = ui.clone();
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(ui) = ui.upgrade() {
-                        ui.set_screen(1);
-                        ui.set_yt_tab(-1);
-                        ui.set_yt_tab_focus(false);
-                        let heading = format!("Suche: {query}");
-                        load_youtube(&ui, &shared, query, heading);
-                    }
-                });
-            }
+            show_search(&shared, &ui, query);
             tiny_http::Response::from_string("ok")
         } else if is_post && url == "/twitch" {
             // Twitch-Kanal direkt abspielen
-            let name = read_body(&mut request).to_lowercase().replace(' ', "");
-            if !name.is_empty() {
-                start_mpv(&shared.player, &[TWITCH_FORMAT.to_string(), format!("https://www.twitch.tv/{name}")]);
-            }
+            let name = read_body(&mut request);
+            play_twitch(&shared, &name);
             tiny_http::Response::from_string("ok")
+        } else if is_post && url == "/voice" {
+            // Sprachbefehl
+            let text = read_body(&mut request);
+            let answer = handle_voice(&text, &shared, &ui);
+            tiny_http::Response::from_string(answer)
         } else {
             tiny_http::Response::from_string("nicht gefunden").with_status_code(tiny_http::StatusCode(404))
         };
@@ -633,7 +799,8 @@ fn run_remote_server(shared: Shared, ui: slint::Weak<AppWindow>) {
 fn show_toast(ui: &AppWindow, text: &str) {
     ui.set_toast(text.into());
     let weak = ui.as_weak();
-    Timer::single_shot(Duration::from_secs(2), move || {
+    let secs = if text.chars().count() > 30 { 5 } else { 2 };
+    Timer::single_shot(Duration::from_secs(secs), move || {
         if let Some(ui) = weak.upgrade() {
             ui.set_toast(SharedString::new());
         }
@@ -663,14 +830,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 return;
             };
             match index {
-                0 => {
-                    ui.set_screen(1);
-                    if shared.yt_items.lock().unwrap().is_empty() {
-                        ui.set_yt_tab(0);
-                        ui.set_yt_tab_focus(true);
-                        load_youtube(&ui, &shared, YT_TABS[0].1.to_string(), "YouTube".to_string());
-                    }
-                }
+                0 => open_youtube(&ui, &shared),
                 1 => {
                     ui.set_screen(2);
                     load_twitch(&ui, &shared);
@@ -684,6 +844,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     ],
                 ),
                 3 => play_disc(&ui, &shared),
+                6 => show_toast(&ui, "Am iPhone: Kontrollzentrum → Bildschirmsynchronisierung → TV-Box"),
                 _ => show_toast(&ui, "Diese App kommt bald!"),
             }
         });
@@ -744,6 +905,9 @@ fn main() -> Result<(), slint::PlatformError> {
         update();
         clock_timer.start(TimerMode::Repeated, Duration::from_secs(1), update);
     }
+
+    // AirPlay-Empfänger im Hintergrund starten
+    thread::spawn(run_airplay);
 
     // Laufwerk im Hintergrund beobachten
     {

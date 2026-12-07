@@ -486,13 +486,13 @@ export component AppWindow inherits Window {
 
     // Kurze Meldung unten in der Mitte
     if root.toast != "" : Rectangle {
-        width: 520px;
+        width: Math.max(520px, toast-label.preferred-width + 64px);
         height: 64px;
         x: (parent.width - self.width) / 2;
         y: parent.height - 150px;
         border-radius: 32px;
         background: #000000c8;
-        Text {
+        toast-label := Text {
             width: parent.width;
             height: parent.height;
             text: root.toast;
