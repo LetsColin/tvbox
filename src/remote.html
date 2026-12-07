@@ -43,6 +43,10 @@
     <input id="q" type="search" placeholder="Auf YouTube suchen …" autocomplete="off">
     <button type="submit">Los</button>
   </form>
+  <form class="search" id="twitch">
+    <input id="tw" type="search" placeholder="Twitch-Kanal ansehen …" autocomplete="off" autocapitalize="off">
+    <button type="submit">▶</button>
+  </form>
 
   <div class="pad" id="pad">
     <div class="hint">Wischen zum Navigieren<br>Tippen = OK</div>
@@ -84,7 +88,16 @@
     const q = document.getElementById('q').value.trim();
     if (!q) return;
     fetch('/search', { method: 'POST', body: q })
-      .then(() => { statusEl.textContent = 'Suche „' + q + '“ …'; document.getElementById('q').blur(); })
+      .then(() => { statusEl.textContent = 'Suche „' + q + '“ – Ergebnisse auf dem Fernseher'; document.getElementById('q').blur(); })
+      .catch(() => { statusEl.textContent = 'Keine Verbindung zur TV-Box'; });
+  });
+
+  document.getElementById('twitch').addEventListener('submit', e => {
+    e.preventDefault();
+    const name = document.getElementById('tw').value.trim();
+    if (!name) return;
+    fetch('/twitch', { method: 'POST', body: name })
+      .then(() => { statusEl.textContent = 'Starte Twitch: ' + name + ' …'; document.getElementById('tw').blur(); })
       .catch(() => { statusEl.textContent = 'Keine Verbindung zur TV-Box'; });
   });
 

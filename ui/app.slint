@@ -9,23 +9,35 @@ export struct AppInfo {
     ready: bool,
 }
 
-// Eine einzelne App-Kachel. Die ausgewählte wird größer und bekommt einen Schatten.
+// Ein Video / ein Stream in einer Liste
+export struct MediaItem {
+    title: string,
+    subtitle: string,
+    badge: string,
+    live: bool,
+    thumb: image,
+}
+
+// ---------------------------------------------------------------------------
+// Startbildschirm: App-Kachel
+// ---------------------------------------------------------------------------
+
 component AppTile inherits Rectangle {
     in property <AppInfo> app;
     in property <bool> selected;
 
-    width: 180px;
-    height: 165px;
+    width: 160px;
+    height: 150px;
 
-    card := Rectangle {
-        width: root.selected ? 180px : 150px;
-        height: root.selected ? 112px : 94px;
+    Rectangle {
+        width: root.selected ? 160px : 132px;
+        height: root.selected ? 100px : 82px;
         x: (root.width - self.width) / 2;
-        y: (112px - self.height) / 2;
+        y: (100px - self.height) / 2;
         border-radius: 16px;
         background: @linear-gradient(135deg, root.app.color-a 0%, root.app.color-b 100%);
-        drop-shadow-blur: root.selected ? 28px : 0px;
-        drop-shadow-offset-y: root.selected ? 12px : 0px;
+        drop-shadow-blur: root.selected ? 26px : 0px;
+        drop-shadow-offset-y: root.selected ? 10px : 0px;
         drop-shadow-color: #000000a0;
         animate width, height, drop-shadow-blur, drop-shadow-offset-y {
             duration: 180ms;
@@ -36,7 +48,7 @@ component AppTile inherits Rectangle {
             width: parent.width;
             height: parent.height;
             text: root.app.icon;
-            font-size: root.selected ? 52px : 44px;
+            font-size: root.selected ? 46px : 38px;
             color: white;
             horizontal-alignment: center;
             vertical-alignment: center;
@@ -49,14 +61,205 @@ component AppTile inherits Rectangle {
 
     Text {
         x: 0px;
-        y: 128px;
+        y: 114px;
         width: root.width;
         text: root.app.ready ? root.app.name : root.app.name + " · bald";
-        font-size: 20px;
+        font-size: 18px;
         color: root.selected ? #ffffff : #ffffff80;
         horizontal-alignment: center;
     }
 }
+
+// ---------------------------------------------------------------------------
+// Video-Kachel mit Vorschaubild (YouTube, Twitch ...)
+// ---------------------------------------------------------------------------
+
+component MediaCard inherits Rectangle {
+    in property <MediaItem> item;
+    in property <bool> selected;
+
+    width: 268px;
+    height: 232px;
+
+    // Weißer Rahmen um die ausgewählte Kachel
+    Rectangle {
+        x: -4px;
+        y: -4px;
+        width: 276px;
+        height: 159px;
+        border-radius: 15px;
+        background: white;
+        opacity: root.selected ? 1 : 0;
+        animate opacity { duration: 150ms; }
+    }
+
+    // Vorschaubild
+    Rectangle {
+        width: 268px;
+        height: 151px;
+        border-radius: 12px;
+        clip: true;
+        background: #2c2c2e;
+
+        Image {
+            width: parent.width;
+            height: parent.height;
+            source: root.item.thumb;
+            image-fit: cover;
+        }
+
+        // Dauer bzw. "LIVE" unten rechts
+        if root.item.badge != "" : Rectangle {
+            x: parent.width - self.width - 8px;
+            y: parent.height - self.height - 8px;
+            width: badge-label.preferred-width + 14px;
+            height: 24px;
+            border-radius: 6px;
+            background: root.item.live ? #e91916 : #000000b4;
+            badge-label := Text {
+                x: 7px;
+                width: self.preferred-width;
+                height: parent.height;
+                vertical-alignment: center;
+                text: root.item.badge;
+                font-size: 14px;
+                font-weight: 700;
+                color: white;
+            }
+        }
+    }
+
+    Text {
+        x: 0px;
+        y: 162px;
+        width: root.width;
+        height: 46px;
+        text: root.item.title;
+        font-size: 17px;
+        font-weight: 600;
+        wrap: word-wrap;
+        overflow: elide;
+        color: root.selected ? #ffffff : #ffffffb0;
+    }
+
+    Text {
+        x: 0px;
+        y: 210px;
+        width: root.width;
+        text: root.item.subtitle;
+        font-size: 14px;
+        overflow: elide;
+        color: #ffffff70;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Seite mit Video-Raster (wird für YouTube und Twitch benutzt)
+// ---------------------------------------------------------------------------
+
+component VideoPage inherits Rectangle {
+    in property <string> heading;
+    in property <string> hint;
+    in property <string> clock;
+    in property <color> accent;
+    in property <[string]> tabs;
+    in property <int> tab-index;
+    in property <bool> tab-focus;
+    in property <[MediaItem]> items;
+    in property <int> selected;
+    in property <string> status;
+
+    background: @linear-gradient(180deg, root.accent.darker(0.7) 0%, #07070b 45%);
+
+    VerticalLayout {
+        width: parent.width;
+        height: parent.height;
+        padding-left: 50px;
+        padding-right: 50px;
+        padding-top: 34px;
+        spacing: 18px;
+
+        // Kopfzeile
+        HorizontalLayout {
+            spacing: 24px;
+            Text {
+                text: root.heading;
+                font-size: 40px;
+                font-weight: 800;
+                color: white;
+                overflow: elide;
+            }
+            Rectangle { horizontal-stretch: 1; }
+            Text {
+                text: root.hint;
+                font-size: 17px;
+                color: #ffffff60;
+                vertical-alignment: center;
+            }
+            Text {
+                text: root.clock;
+                font-size: 24px;
+                font-weight: 600;
+                color: white;
+                vertical-alignment: center;
+            }
+        }
+
+        // Kategorien (nur bei YouTube)
+        if root.tabs.length > 0 : HorizontalLayout {
+            spacing: 10px;
+            alignment: start;
+            for tab[i] in root.tabs : Rectangle {
+                height: 40px;
+                width: tab-label.preferred-width + 32px;
+                border-radius: 20px;
+                background: i == root.tab-index ? (root.tab-focus ? #ffffff : #ffffff30) : #00000000;
+                tab-label := Text {
+                    x: 16px;
+                    width: self.preferred-width;
+                    height: parent.height;
+                    vertical-alignment: center;
+                    text: tab;
+                    font-size: 18px;
+                    font-weight: 600;
+                    color: i == root.tab-index && root.tab-focus ? #000000 : #ffffff;
+                }
+            }
+        }
+
+        // Raster mit 4 Spalten, scrollt mit der Auswahl mit
+        grid := Rectangle {
+            vertical-stretch: 1;
+            clip: true;
+            property <int> top-row: Math.max(0, Math.floor(root.selected / 4) - 1);
+
+            for item[i] in root.items : MediaCard {
+                x: 8px + (i - Math.floor(i / 4) * 4) * 290px;
+                y: 8px + (Math.floor(i / 4) - grid.top-row) * 250px;
+                item: item;
+                selected: !root.tab-focus && i == root.selected;
+                animate y {
+                    duration: 200ms;
+                    easing: ease-out;
+                }
+            }
+
+            if root.status != "" : Text {
+                width: parent.width;
+                height: parent.height;
+                text: root.status;
+                font-size: 26px;
+                color: #ffffff90;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hauptfenster
+// ---------------------------------------------------------------------------
 
 export component AppWindow inherits Window {
     title: "TV-Box";
@@ -64,18 +267,55 @@ export component AppWindow inherits Window {
     preferred-height: 720px;
     background: #000000;
 
+    // Startbildschirm
     in property <[AppInfo]> apps;
     in-out property <int> selected: 0;
     in property <string> clock: "--:--";
     in property <string> toast: "";
     in property <string> remote-url: "";
 
+    // 0 = Start, 1 = YouTube, 2 = Twitch
+    in-out property <int> screen: 0;
+
+    // YouTube
+    in property <[string]> yt-tabs;
+    in-out property <int> yt-tab: 0;
+    in-out property <bool> yt-tab-focus: true;
+    in property <[MediaItem]> yt-items;
+    in-out property <int> yt-selected: 0;
+    in property <string> yt-status: "";
+    in property <string> yt-heading: "YouTube";
+
+    // Twitch
+    in property <[MediaItem]> tw-items;
+    in-out property <int> tw-selected: 0;
+    in property <string> tw-status: "";
+
     callback launch(int);
+    callback yt-load(int);
+    callback yt-play(int);
+    callback tw-play(int);
 
     property <AppInfo> current: root.apps[root.selected];
 
-    // Wird von der Tastatur UND von der Handy-Fernbedienung aufgerufen
-    public function nav(dir: string) {
+    // Bewegung in einem Raster mit 4 Spalten
+    function grid-move(sel: int, count: int, dir: string) -> int {
+        if (dir == "left") {
+            return Math.max(sel - 1, 0);
+        }
+        if (dir == "right") {
+            return Math.max(Math.min(sel + 1, count - 1), 0);
+        }
+        if (dir == "down") {
+            return Math.max(Math.min(sel + 4, count - 1), 0);
+        }
+        if (dir == "up") {
+            return Math.max(sel - 4, 0);
+        }
+        return sel;
+    }
+
+    function home-nav(dir: string) {
         if (dir == "left") {
             root.selected = Math.max(root.selected - 1, 0);
         } else if (dir == "right") {
@@ -85,73 +325,163 @@ export component AppWindow inherits Window {
         }
     }
 
-    // Hintergrund: färbt sich passend zur ausgewählten App
-    Rectangle {
-        width: parent.width;
-        height: parent.height;
-        background: @linear-gradient(160deg, root.current.color-a.darker(0.5) 0%, #05050a 75%);
+    function yt-nav(dir: string) {
+        if (dir == "back" || dir == "home") {
+            root.screen = 0;
+            return;
+        }
+        if (root.yt-tab-focus) {
+            if (dir == "left" && root.yt-tab > 0) {
+                root.yt-tab -= 1;
+                root.yt-selected = 0;
+                root.yt-load(root.yt-tab);
+            } else if (dir == "right" && root.yt-tab < root.yt-tabs.length - 1) {
+                root.yt-tab += 1;
+                root.yt-selected = 0;
+                root.yt-load(root.yt-tab);
+            } else if ((dir == "down" || dir == "ok") && root.yt-items.length > 0) {
+                root.yt-tab-focus = false;
+            }
+            return;
+        }
+        if (dir == "ok") {
+            root.yt-play(root.yt-selected);
+        } else if (dir == "up" && root.yt-selected < 4) {
+            root.yt-tab-focus = true;
+        } else {
+            root.yt-selected = root.grid-move(root.yt-selected, root.yt-items.length, dir);
+        }
     }
 
-    VerticalLayout {
-        padding: 50px;
-        spacing: 0px;
+    function tw-nav(dir: string) {
+        if (dir == "back" || dir == "home") {
+            root.screen = 0;
+            return;
+        }
+        if (dir == "ok") {
+            root.tw-play(root.tw-selected);
+        } else {
+            root.tw-selected = root.grid-move(root.tw-selected, root.tw-items.length, dir);
+        }
+    }
 
-        // Obere Leiste mit Name und Uhrzeit
-        HorizontalLayout {
-            Text {
-                text: "TV-Box";
-                font-size: 24px;
-                font-weight: 700;
-                color: #ffffffb0;
-            }
-            Rectangle { horizontal-stretch: 1; }
-            Text {
-                text: root.clock;
-                font-size: 26px;
-                font-weight: 600;
-                color: white;
-            }
+    // Wird von der Tastatur UND von der Handy-Fernbedienung aufgerufen
+    public function nav(dir: string) {
+        if (root.screen == 1) {
+            root.yt-nav(dir);
+        } else if (root.screen == 2) {
+            root.tw-nav(dir);
+        } else {
+            root.home-nav(dir);
+        }
+    }
+
+    // ----- Startbildschirm -----
+    Rectangle {
+        visible: root.screen == 0;
+        width: parent.width;
+        height: parent.height;
+
+        // Hintergrund färbt sich passend zur ausgewählten App
+        Rectangle {
+            width: parent.width;
+            height: parent.height;
+            background: @linear-gradient(160deg, root.current.color-a.darker(0.5) 0%, #05050a 75%);
         }
 
-        // "Top Shelf": großer Bereich mit Infos zur ausgewählten App
-        Rectangle {
-            vertical-stretch: 1;
-            VerticalLayout {
-                alignment: center;
-                spacing: 10px;
+        VerticalLayout {
+            width: parent.width;
+            height: parent.height;
+            padding: 50px;
+            spacing: 0px;
+
+            HorizontalLayout {
                 Text {
-                    text: root.current.name;
-                    font-size: 72px;
-                    font-weight: 800;
+                    text: "TV-Box";
+                    font-size: 24px;
+                    font-weight: 700;
+                    color: #ffffffb0;
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Text {
+                    text: root.clock;
+                    font-size: 26px;
+                    font-weight: 600;
                     color: white;
                 }
-                Text {
-                    text: root.current.subtitle;
-                    font-size: 26px;
-                    color: #ffffffb0;
-                    wrap: word-wrap;
+            }
+
+            // "Top Shelf" mit Infos zur ausgewählten App
+            Rectangle {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 10px;
+                    Text {
+                        text: root.current.name;
+                        font-size: 72px;
+                        font-weight: 800;
+                        color: white;
+                    }
+                    Text {
+                        text: root.current.subtitle;
+                        font-size: 26px;
+                        color: #ffffffb0;
+                        wrap: word-wrap;
+                    }
                 }
             }
-        }
 
-        // Reihe mit den App-Kacheln
-        HorizontalLayout {
-            alignment: center;
-            spacing: 12px;
-            for app[i] in root.apps : AppTile {
-                app: app;
-                selected: i == root.selected;
+            HorizontalLayout {
+                alignment: center;
+                spacing: 8px;
+                for app[i] in root.apps : AppTile {
+                    app: app;
+                    selected: i == root.selected;
+                }
+            }
+
+            Rectangle { height: 24px; }
+
+            Text {
+                text: root.remote-url == "" ? "" : "Fernbedienung am Handy:  " + root.remote-url;
+                font-size: 18px;
+                color: #ffffff70;
+                horizontal-alignment: center;
             }
         }
+    }
 
-        Rectangle { height: 24px; }
+    // ----- YouTube -----
+    if root.screen == 1 : VideoPage {
+        width: parent.width;
+        height: parent.height;
+        heading: root.yt-heading;
+        hint: "Suchen: über die Handy-Fernbedienung";
+        clock: root.clock;
+        accent: #ff3b30;
+        tabs: root.yt-tabs;
+        tab-index: root.yt-tab;
+        tab-focus: root.yt-tab-focus;
+        items: root.yt-items;
+        selected: root.yt-selected;
+        status: root.yt-status;
+    }
 
-        Text {
-            text: root.remote-url == "" ? "" : "Fernbedienung am Handy:  " + root.remote-url;
-            font-size: 18px;
-            color: #ffffff70;
-            horizontal-alignment: center;
-        }
+    // ----- Twitch -----
+    if root.screen == 2 : VideoPage {
+        width: parent.width;
+        height: parent.height;
+        heading: "Twitch";
+        hint: "Favoriten: ~/.config/tvbox/twitch.txt";
+        clock: root.clock;
+        accent: #9146ff;
+        tabs: [];
+        tab-index: -1;
+        tab-focus: false;
+        items: root.tw-items;
+        selected: root.tw-selected;
+        status: root.tw-status;
     }
 
     // Kurze Meldung unten in der Mitte
@@ -183,8 +513,14 @@ export component AppWindow inherits Window {
                 root.nav("left");
             } else if (event.text == Key.RightArrow) {
                 root.nav("right");
+            } else if (event.text == Key.UpArrow) {
+                root.nav("up");
+            } else if (event.text == Key.DownArrow) {
+                root.nav("down");
             } else if (event.text == Key.Return) {
                 root.nav("ok");
+            } else if (event.text == Key.Escape || event.text == Key.Backspace) {
+                root.nav("back");
             } else {
                 return reject;
             }

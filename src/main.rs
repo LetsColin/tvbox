@@ -1,11 +1,13 @@
 use std::io::Read;
 use std::net::UdpSocket;
+use std::path::PathBuf;
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use slint::{Color, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use slint::{Color, Image, ModelRc, SharedString, Timer, TimerMode, VecModel};
 
 slint::include_modules!();
 
@@ -15,11 +17,72 @@ const MPV_SOCKET: &str = "/tmp/tvbox-mpv.sock";
 const REMOTE_PORT: u16 = 8080;
 /// Die Webseite für die Handy-Fernbedienung
 const REMOTE_HTML: &str = include_str!("remote.html");
+/// Hier werden Vorschaubilder zwischengespeichert
+const THUMB_DIR: &str = "/tmp/tvbox-thumbs";
+/// Twitch: höchstens 1080p mit 30 fps, sonst 720p
+const TWITCH_FORMAT: &str = "--ytdl-format=best[height<=1080][fps<=30]/best[height<=720]/best";
+
+/// YouTube-Kategorien: (Name im Menü, Suchbegriff)
+const YT_TABS: &[(&str, &str)] = &[
+    ("Empfohlen", "beliebte videos deutschland"),
+    ("Musik", "neue musik"),
+    ("Gaming", "gaming deutsch"),
+    ("Nachrichten", "nachrichten heute"),
+    ("Sport", "sport highlights"),
+    ("Comedy", "comedy deutsch"),
+    ("Wissen", "dokumentation wissen"),
+];
+
+/// Standard-Favoriten für Twitch (änderbar in ~/.config/tvbox/twitch.txt)
+const TWITCH_DEFAULTS: &[&str] = &[
+    "papaplatte",
+    "montanablack88",
+    "trymacs",
+    "handofblood",
+    "eliasn97",
+    "gronkh",
+    "rewinside",
+    "staiy",
+];
 
 type Player = Arc<Mutex<Option<Child>>>;
 
+/// Ein Video oder Stream, so wie Rust es kennt
+#[derive(Clone, Default)]
+struct ItemData {
+    title: String,
+    subtitle: String,
+    badge: String,
+    live: bool,
+    thumb_url: String,
+    thumb_path: PathBuf,
+    play_url: String,
+}
+
+/// Alles, was zwischen Menü, Fernbedienung und Hintergrund-Threads geteilt wird
+#[derive(Clone)]
+struct Shared {
+    player: Player,
+    yt_generation: Arc<AtomicU64>,
+    tw_generation: Arc<AtomicU64>,
+    yt_items: Arc<Mutex<Vec<ItemData>>>,
+    tw_items: Arc<Mutex<Vec<ItemData>>>,
+}
+
+impl Shared {
+    fn new() -> Self {
+        Shared {
+            player: Arc::new(Mutex::new(None)),
+            yt_generation: Arc::new(AtomicU64::new(0)),
+            tw_generation: Arc::new(AtomicU64::new(0)),
+            yt_items: Arc::new(Mutex::new(Vec::new())),
+            tw_items: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
-// Apps
+// Apps auf dem Startbildschirm
 // ---------------------------------------------------------------------------
 
 fn app(name: &str, icon: &str, subtitle: &str, a: u32, b: u32, ready: bool) -> AppInfo {
@@ -35,24 +98,14 @@ fn app(name: &str, icon: &str, subtitle: &str, a: u32, b: u32, ready: bool) -> A
 
 fn apps() -> Vec<AppInfo> {
     vec![
-        app("YouTube", "▶", "Videos schauen – suchen kannst du über die Handy-Fernbedienung", 0xff3b30, 0x8a0a12, true),
+        app("YouTube", "▶", "Videos entdecken, suchen und schauen", 0xff3b30, 0x8a0a12, true),
+        app("Twitch", "◆", "Deine Lieblings-Streamer live", 0x9146ff, 0x3b1d8f, true),
         app("Musik", "♫", "Chillige Musik zum Nebenbeihören", 0xff2d92, 0x6b21d6, true),
         app("Filme", "■", "Deine Filme und Serien von Jellyfin", 0x0a84ff, 0x00347a, false),
         app("Radio", "◉", "Tausende Radiosender aus aller Welt", 0xff9f0a, 0xa84300, false),
         app("AirPlay", "▲", "Dein iPhone auf dem Fernseher", 0x8e8e93, 0x2c2c2e, false),
         app("Fraktal", "✦", "Ein hypnotisches Mandelbrot-Fraktal zum Testen", 0x30d158, 0x0b5e28, true),
     ]
-}
-
-/// Was beim Starten einer App passiert. `None` = App gibt es noch nicht.
-fn app_command(index: i32) -> Option<Vec<String>> {
-    let args: &[&str] = match index {
-        0 => &["ytdl://ytsearch:lofi hip hop"],
-        1 => &["--force-window=yes", "--no-video", "ytdl://ytsearch:chill music mix"],
-        5 => &["av://lavfi:mandelbrot"],
-        _ => return None,
-    };
-    Some(args.iter().map(|s| s.to_string()).collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -105,6 +158,223 @@ fn mpv_command(json: &str) {
 fn mpv_command(_json: &str) {}
 
 // ---------------------------------------------------------------------------
+// Inhalte laden (YouTube, Twitch, Vorschaubilder)
+// ---------------------------------------------------------------------------
+
+/// Sucht auf YouTube über yt-dlp (ohne Konto, ohne API-Schlüssel)
+fn youtube_search(query: &str) -> Vec<ItemData> {
+    let output = Command::new("yt-dlp")
+        .args([
+            "--flat-playlist",
+            "--no-warnings",
+            "--print",
+            "%(id)s\t%(title)s\t%(channel,uploader|)s\t%(duration_string|)s",
+        ])
+        .arg(format!("ytsearch20:{query}"))
+        .output();
+    let Ok(output) = output else {
+        return Vec::new();
+    };
+
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split('\t');
+            let id = parts.next()?.trim().to_string();
+            let title = parts.next().unwrap_or("").to_string();
+            let channel = parts.next().unwrap_or("").to_string();
+            let duration = parts.next().unwrap_or("").trim().to_string();
+            if id.is_empty() || id == "NA" {
+                return None;
+            }
+            Some(ItemData {
+                title,
+                subtitle: if channel == "NA" { String::new() } else { channel },
+                badge: if duration == "NA" { String::new() } else { duration },
+                live: false,
+                thumb_url: format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"),
+                thumb_path: PathBuf::from(THUMB_DIR).join(format!("yt-{id}.jpg")),
+                play_url: format!("https://www.youtube.com/watch?v={id}"),
+            })
+        })
+        .collect()
+}
+
+/// Liest die Twitch-Favoriten (eine Zeile pro Kanal)
+fn twitch_channels() -> Vec<String> {
+    let defaults: Vec<String> = TWITCH_DEFAULTS.iter().map(|s| s.to_string()).collect();
+    let Ok(home) = std::env::var("HOME") else {
+        return defaults;
+    };
+    let path = PathBuf::from(home).join(".config/tvbox/twitch.txt");
+    match std::fs::read_to_string(&path) {
+        Ok(text) => text
+            .lines()
+            .map(|l| l.trim().to_lowercase())
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect(),
+        Err(_) => {
+            // Datei gibt es noch nicht -> mit Standard-Kanälen anlegen
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let text = format!("# Ein Twitch-Kanal pro Zeile\n{}\n", defaults.join("\n"));
+            let _ = std::fs::write(&path, text);
+            defaults
+        }
+    }
+}
+
+/// Prüft, ob ein Twitch-Kanal gerade live ist
+fn check_twitch(name: &str) -> ItemData {
+    let url = format!("https://www.twitch.tv/{name}");
+    let output = Command::new("yt-dlp")
+        .args([
+            "--no-warnings",
+            "--skip-download",
+            "--print",
+            "%(description,title|)s\t%(uploader|)s",
+        ])
+        .arg(&url)
+        .output();
+
+    let text = match &output {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        _ => String::new(),
+    };
+    let live = !text.is_empty();
+    let mut parts = text.split('\t');
+    let stream_title = parts.next().unwrap_or("").to_string();
+    let display_name = parts.next().unwrap_or("").trim().to_string();
+    let display_name = if display_name.is_empty() || display_name == "NA" {
+        name.to_string()
+    } else {
+        display_name
+    };
+
+    ItemData {
+        title: if live { stream_title } else { display_name.clone() },
+        subtitle: if live { display_name } else { "Gerade offline".to_string() },
+        badge: if live { "LIVE".to_string() } else { "Offline".to_string() },
+        live,
+        thumb_url: if live {
+            format!("https://static-cdn.jtvnw.net/previews-ttv/live_user_{name}-440x248.jpg")
+        } else {
+            String::new()
+        },
+        thumb_path: PathBuf::from(THUMB_DIR).join(format!("tw-{name}.jpg")),
+        play_url: url,
+    }
+}
+
+/// Lädt alle Vorschaubilder auf einmal (parallel) mit curl herunter
+fn download_thumbs(items: &[ItemData]) {
+    let list: Vec<&ItemData> = items.iter().filter(|i| !i.thumb_url.is_empty()).collect();
+    if list.is_empty() {
+        return;
+    }
+    let _ = std::fs::create_dir_all(THUMB_DIR);
+    let mut cmd = Command::new("curl");
+    cmd.args(["-s", "-L", "-Z", "--max-time", "20"]);
+    for item in list {
+        cmd.arg("-o").arg(&item.thumb_path).arg(&item.thumb_url);
+    }
+    let _ = cmd.status();
+}
+
+/// Macht aus den Rust-Daten eine Liste fürs Menü (muss im UI-Thread laufen)
+fn to_model(items: &[ItemData]) -> ModelRc<MediaItem> {
+    let list: Vec<MediaItem> = items
+        .iter()
+        .map(|it| MediaItem {
+            title: it.title.as_str().into(),
+            subtitle: it.subtitle.as_str().into(),
+            badge: it.badge.as_str().into(),
+            live: it.live,
+            thumb: if it.thumb_url.is_empty() {
+                Image::default()
+            } else {
+                Image::load_from_path(&it.thumb_path).unwrap_or_default()
+            },
+        })
+        .collect();
+    ModelRc::new(VecModel::from(list))
+}
+
+/// Schickt fertig geladene Inhalte an das Menü
+fn publish(weak: slint::Weak<AppWindow>, shared: Shared, items: Vec<ItemData>, twitch: bool, generation: u64) {
+    let _ = slint::invoke_from_event_loop(move || {
+        let counter = if twitch { &shared.tw_generation } else { &shared.yt_generation };
+        // Inzwischen wurde schon etwas Neues angefordert -> veraltetes Ergebnis wegwerfen
+        if counter.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        let model = to_model(&items);
+        let empty = items.is_empty();
+        if twitch {
+            ui.set_tw_items(model);
+            ui.set_tw_status(if empty { "Keine Kanäle gefunden".into() } else { SharedString::new() });
+            if ui.get_tw_selected() >= items.len() as i32 {
+                ui.set_tw_selected(0);
+            }
+            *shared.tw_items.lock().unwrap() = items;
+        } else {
+            ui.set_yt_items(model);
+            ui.set_yt_status(if empty {
+                "Nichts gefunden – ist die Box mit dem Internet verbunden?".into()
+            } else {
+                SharedString::new()
+            });
+            *shared.yt_items.lock().unwrap() = items;
+        }
+    });
+}
+
+fn load_youtube(ui: &AppWindow, shared: &Shared, query: String, heading: String) {
+    ui.set_yt_heading(heading.into());
+    ui.set_yt_status("Lädt …".into());
+    ui.set_yt_items(ModelRc::new(VecModel::from(Vec::<MediaItem>::new())));
+    ui.set_yt_selected(0);
+    shared.yt_items.lock().unwrap().clear();
+
+    let generation = shared.yt_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let shared = shared.clone();
+    let weak = ui.as_weak();
+    thread::spawn(move || {
+        let items = youtube_search(&query);
+        download_thumbs(&items);
+        publish(weak, shared, items, false, generation);
+    });
+}
+
+fn load_twitch(ui: &AppWindow, shared: &Shared) {
+    ui.set_tw_status(if shared.tw_items.lock().unwrap().is_empty() {
+        "Prüfe, wer gerade live ist …".into()
+    } else {
+        SharedString::new()
+    });
+
+    let generation = shared.tw_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let shared = shared.clone();
+    let weak = ui.as_weak();
+    thread::spawn(move || {
+        // Alle Kanäle gleichzeitig prüfen
+        let handles: Vec<_> = twitch_channels()
+            .into_iter()
+            .map(|name| thread::spawn(move || check_twitch(&name)))
+            .collect();
+        let mut items: Vec<ItemData> = handles.into_iter().filter_map(|h| h.join().ok()).collect();
+        // Wer live ist, kommt nach vorne
+        items.sort_by_key(|i| !i.live);
+        download_thumbs(&items);
+        publish(weak, shared, items, true, generation);
+    });
+}
+
+// ---------------------------------------------------------------------------
 // Handy-Fernbedienung
 // ---------------------------------------------------------------------------
 
@@ -115,8 +385,8 @@ fn local_ip() -> Option<String> {
     Some(socket.local_addr().ok()?.ip().to_string())
 }
 
-fn handle_key(key: &str, player: &Player, ui: &slint::Weak<AppWindow>) {
-    if player_running(player) {
+fn handle_key(key: &str, shared: &Shared, ui: &slint::Weak<AppWindow>) {
+    if player_running(&shared.player) {
         // Ein Video läuft -> Tasten steuern den Player
         let cmd = match key {
             "left" => r#"{"command":["seek",-10]}"#,
@@ -134,13 +404,23 @@ fn handle_key(key: &str, player: &Player, ui: &slint::Weak<AppWindow>) {
         let ui = ui.clone();
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(ui) = ui.upgrade() {
-                ui.invoke_nav(SharedString::from(key));
+                if key == "home" {
+                    ui.set_screen(0);
+                } else {
+                    ui.invoke_nav(SharedString::from(key));
+                }
             }
         });
     }
 }
 
-fn run_remote_server(player: Player, ui: slint::Weak<AppWindow>) {
+fn read_body(request: &mut tiny_http::Request) -> String {
+    let mut body = String::new();
+    let _ = request.as_reader().read_to_string(&mut body);
+    body.trim().to_string()
+}
+
+fn run_remote_server(shared: Shared, ui: slint::Weak<AppWindow>) {
     let server = match tiny_http::Server::http(("0.0.0.0", REMOTE_PORT)) {
         Ok(server) => server,
         Err(e) => {
@@ -154,17 +434,37 @@ fn run_remote_server(player: Player, ui: slint::Weak<AppWindow>) {
         let is_post = *request.method() == tiny_http::Method::Post;
 
         let response = if url == "/" {
-            let header = tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..]).unwrap();
+            let header =
+                tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..]).unwrap();
             tiny_http::Response::from_string(REMOTE_HTML).with_header(header)
         } else if is_post && url.starts_with("/key/") {
-            handle_key(&url["/key/".len()..], &player, &ui);
+            handle_key(&url["/key/".len()..], &shared, &ui);
             tiny_http::Response::from_string("ok")
         } else if is_post && url == "/search" {
-            let mut query = String::new();
-            let _ = request.as_reader().read_to_string(&mut query);
-            let query = query.trim();
+            // YouTube-Suche: Ergebnisse im Menü anzeigen
+            let query = read_body(&mut request);
             if !query.is_empty() {
-                start_mpv(&player, &[format!("ytdl://ytsearch:{query}")]);
+                if player_running(&shared.player) {
+                    mpv_command(r#"{"command":["quit"]}"#);
+                }
+                let shared = shared.clone();
+                let ui = ui.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui.upgrade() {
+                        ui.set_screen(1);
+                        ui.set_yt_tab(-1);
+                        ui.set_yt_tab_focus(false);
+                        let heading = format!("Suche: {query}");
+                        load_youtube(&ui, &shared, query, heading);
+                    }
+                });
+            }
+            tiny_http::Response::from_string("ok")
+        } else if is_post && url == "/twitch" {
+            // Twitch-Kanal direkt abspielen
+            let name = read_body(&mut request).to_lowercase().replace(' ', "");
+            if !name.is_empty() {
+                start_mpv(&shared.player, &[TWITCH_FORMAT.to_string(), format!("https://www.twitch.tv/{name}")]);
             }
             tiny_http::Response::from_string("ok")
         } else {
@@ -193,23 +493,90 @@ fn main() -> Result<(), slint::PlatformError> {
     let ui = AppWindow::new()?;
     ui.set_apps(ModelRc::new(VecModel::from(apps())));
 
-    let player: Player = Arc::new(Mutex::new(None));
+    let tabs: Vec<SharedString> = YT_TABS.iter().map(|(name, _)| SharedString::from(*name)).collect();
+    ui.set_yt_tabs(ModelRc::new(VecModel::from(tabs)));
+
+    let shared = Shared::new();
 
     // Adresse der Fernbedienung unten im Menü anzeigen
     if let Some(ip) = local_ip() {
         ui.set_remote_url(format!("http://{ip}:{REMOTE_PORT}").into());
     }
 
-    // App starten (Enter / OK)
+    // App auf dem Startbildschirm geöffnet (Enter / OK)
     {
-        let player = player.clone();
+        let shared = shared.clone();
         let weak = ui.as_weak();
-        ui.on_launch(move |index| match app_command(index) {
-            Some(args) => start_mpv(&player, &args),
-            None => {
-                if let Some(ui) = weak.upgrade() {
-                    show_toast(&ui, "Diese App kommt bald!");
+        ui.on_launch(move |index| {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            match index {
+                0 => {
+                    ui.set_screen(1);
+                    if shared.yt_items.lock().unwrap().is_empty() {
+                        ui.set_yt_tab(0);
+                        ui.set_yt_tab_focus(true);
+                        load_youtube(&ui, &shared, YT_TABS[0].1.to_string(), "YouTube".to_string());
+                    }
                 }
+                1 => {
+                    ui.set_screen(2);
+                    load_twitch(&ui, &shared);
+                }
+                2 => start_mpv(
+                    &shared.player,
+                    &[
+                        "--force-window=yes".to_string(),
+                        "--no-video".to_string(),
+                        "ytdl://ytsearch:chill music mix".to_string(),
+                    ],
+                ),
+                6 => start_mpv(&shared.player, &["av://lavfi:mandelbrot".to_string()]),
+                _ => show_toast(&ui, "Diese App kommt bald!"),
+            }
+        });
+    }
+
+    // YouTube: andere Kategorie gewählt
+    {
+        let shared = shared.clone();
+        let weak = ui.as_weak();
+        ui.on_yt_load(move |tab| {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            if let Some((_, query)) = YT_TABS.get(tab as usize) {
+                load_youtube(&ui, &shared, query.to_string(), "YouTube".to_string());
+            }
+        });
+    }
+
+    // YouTube: Video abspielen
+    {
+        let shared = shared.clone();
+        ui.on_yt_play(move |index| {
+            let url = shared.yt_items.lock().unwrap().get(index as usize).map(|it| it.play_url.clone());
+            if let Some(url) = url {
+                start_mpv(&shared.player, &[url]);
+            }
+        });
+    }
+
+    // Twitch: Stream abspielen
+    {
+        let shared = shared.clone();
+        let weak = ui.as_weak();
+        ui.on_tw_play(move |index| {
+            let item = shared.tw_items.lock().unwrap().get(index as usize).cloned();
+            match item {
+                Some(it) if it.live => start_mpv(&shared.player, &[TWITCH_FORMAT.to_string(), it.play_url]),
+                Some(_) => {
+                    if let Some(ui) = weak.upgrade() {
+                        show_toast(&ui, "Der Kanal ist gerade offline");
+                    }
+                }
+                None => {}
             }
         });
     }
@@ -229,9 +596,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
     // Handy-Fernbedienung im Hintergrund starten
     {
-        let player = player.clone();
+        let shared = shared.clone();
         let weak = ui.as_weak();
-        thread::spawn(move || run_remote_server(player, weak));
+        thread::spawn(move || run_remote_server(shared, weak));
     }
 
     ui.run()
