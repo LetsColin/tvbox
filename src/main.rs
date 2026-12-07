@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use slint::{Color, Image, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use slint::{Color, Image, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 
 slint::include_modules!();
 
@@ -21,6 +21,10 @@ const REMOTE_HTML: &str = include_str!("remote.html");
 const THUMB_DIR: &str = "/tmp/tvbox-thumbs";
 /// Twitch: höchstens 1080p mit 30 fps, sonst 720p
 const TWITCH_FORMAT: &str = "--ytdl-format=best[height<=1080][fps<=30]/best[height<=720]/best";
+/// Das Laufwerk für CDs, DVDs und Blu-rays
+const DISC_DEVICE: &str = "/dev/sr0";
+/// Position der Disc-Kachel auf dem Startbildschirm
+const DISC_APP: usize = 3;
 
 /// YouTube-Kategorien: (Name im Menü, Suchbegriff)
 const YT_TABS: &[(&str, &str)] = &[
@@ -47,6 +51,16 @@ const TWITCH_DEFAULTS: &[&str] = &[
 
 type Player = Arc<Mutex<Option<Child>>>;
 
+/// Was gerade im Laufwerk liegt
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Disc {
+    None,
+    Audio,
+    Dvd,
+    Bluray,
+    Data,
+}
+
 /// Ein Video oder Stream, so wie Rust es kennt
 #[derive(Clone, Default)]
 struct ItemData {
@@ -67,6 +81,7 @@ struct Shared {
     tw_generation: Arc<AtomicU64>,
     yt_items: Arc<Mutex<Vec<ItemData>>>,
     tw_items: Arc<Mutex<Vec<ItemData>>>,
+    disc: Arc<Mutex<Disc>>,
 }
 
 impl Shared {
@@ -77,6 +92,7 @@ impl Shared {
             tw_generation: Arc::new(AtomicU64::new(0)),
             yt_items: Arc::new(Mutex::new(Vec::new())),
             tw_items: Arc::new(Mutex::new(Vec::new())),
+            disc: Arc::new(Mutex::new(Disc::None)),
         }
     }
 }
@@ -101,10 +117,10 @@ fn apps() -> Vec<AppInfo> {
         app("YouTube", "▶", "Videos entdecken, suchen und schauen", 0xff3b30, 0x8a0a12, true),
         app("Twitch", "◆", "Deine Lieblings-Streamer live", 0x9146ff, 0x3b1d8f, true),
         app("Musik", "♫", "Chillige Musik zum Nebenbeihören", 0xff2d92, 0x6b21d6, true),
+        app("Disc", "◎", "Keine Disc eingelegt", 0xffd60a, 0x9a6a00, true),
         app("Filme", "■", "Deine Filme und Serien von Jellyfin", 0x0a84ff, 0x00347a, false),
         app("Radio", "◉", "Tausende Radiosender aus aller Welt", 0xff9f0a, 0xa84300, false),
         app("AirPlay", "▲", "Dein iPhone auf dem Fernseher", 0x8e8e93, 0x2c2c2e, false),
-        app("Fraktal", "✦", "Ein hypnotisches Mandelbrot-Fraktal zum Testen", 0x30d158, 0x0b5e28, true),
     ]
 }
 
@@ -375,6 +391,141 @@ fn load_twitch(ui: &AppWindow, shared: &Shared) {
 }
 
 // ---------------------------------------------------------------------------
+// CD / DVD / Blu-ray
+// ---------------------------------------------------------------------------
+
+/// Fragt das Laufwerk, was eingelegt ist (mit dem Linux-Hilfsprogramm cdrom_id)
+fn detect_disc() -> Disc {
+    let tool = ["/usr/lib/udev/cdrom_id", "/lib/udev/cdrom_id"]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).exists());
+    let Some(tool) = tool else {
+        return Disc::None;
+    };
+    let Ok(output) = Command::new(tool).arg(DISC_DEVICE).output() else {
+        return Disc::None;
+    };
+    let text = String::from_utf8_lossy(&output.stdout).to_string();
+
+    // z. B. "ID_CDROM_MEDIA_DVD=1" oder "ID_CDROM_MEDIA_DVD_R=1"
+    let has = |prefix: &str| {
+        text.lines()
+            .any(|l| l.starts_with(prefix) && l.trim_end().ends_with("=1"))
+    };
+    let audio_tracks = text
+        .lines()
+        .find_map(|l| l.strip_prefix("ID_CDROM_MEDIA_TRACK_COUNT_AUDIO="))
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+
+    if !text.lines().any(|l| l.trim() == "ID_CDROM_MEDIA=1") {
+        Disc::None
+    } else if has("ID_CDROM_MEDIA_BD") {
+        Disc::Bluray
+    } else if has("ID_CDROM_MEDIA_DVD") {
+        Disc::Dvd
+    } else if audio_tracks > 0 {
+        Disc::Audio
+    } else {
+        Disc::Data
+    }
+}
+
+fn disc_text(disc: Disc) -> &'static str {
+    match disc {
+        Disc::None => "Keine Disc eingelegt",
+        Disc::Audio => "Musik-CD eingelegt – OK zum Abspielen",
+        Disc::Dvd => "DVD eingelegt – OK zum Abspielen",
+        Disc::Bluray => "Blu-ray eingelegt – OK zum Abspielen",
+        Disc::Data => "Daten-Disc eingelegt",
+    }
+}
+
+fn disc_name(disc: Disc) -> &'static str {
+    match disc {
+        Disc::None => "Keine Disc",
+        Disc::Audio => "Musik-CD",
+        Disc::Dvd => "DVD",
+        Disc::Bluray => "Blu-ray",
+        Disc::Data => "Daten-Disc",
+    }
+}
+
+/// Wird aufgerufen, wenn eine Disc eingelegt oder herausgenommen wurde (UI-Thread)
+fn disc_changed(ui: &AppWindow, disc: Disc) {
+    let apps = ui.get_apps();
+    if let Some(mut info) = apps.row_data(DISC_APP) {
+        info.subtitle = disc_text(disc).into();
+        apps.set_row_data(DISC_APP, info);
+    }
+    if disc != Disc::None {
+        show_toast(ui, &format!("{} erkannt", disc_name(disc)));
+        // Auf dem Startbildschirm direkt die Disc-Kachel auswählen
+        if ui.get_screen() == 0 {
+            ui.set_selected(DISC_APP as i32);
+        }
+    }
+}
+
+/// Schaut alle 3 Sekunden ins Laufwerk (nicht, während etwas abgespielt wird)
+fn watch_disc(shared: Shared, ui: slint::Weak<AppWindow>) {
+    let mut last = Disc::None;
+    loop {
+        if !player_running(&shared.player) {
+            let now = detect_disc();
+            if now != last {
+                last = now;
+                *shared.disc.lock().unwrap() = now;
+                let ui = ui.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui.upgrade() {
+                        disc_changed(&ui, now);
+                    }
+                });
+            }
+        }
+        thread::sleep(Duration::from_secs(3));
+    }
+}
+
+/// Spielt die eingelegte Disc ab
+fn play_disc(ui: &AppWindow, shared: &Shared) {
+    let disc = *shared.disc.lock().unwrap();
+    let args: Vec<String> = match disc {
+        Disc::Audio => vec![
+            "--force-window=yes".to_string(),
+            format!("--cdrom-device={DISC_DEVICE}"),
+            "cdda://".to_string(),
+        ],
+        Disc::Dvd => vec![format!("--dvd-device={DISC_DEVICE}"), "dvd://".to_string()],
+        Disc::Bluray => vec![format!("--bluray-device={DISC_DEVICE}"), "bd://".to_string()],
+        Disc::Data => {
+            show_toast(ui, "Daten-Discs werden noch nicht unterstützt");
+            return;
+        }
+        Disc::None => {
+            show_toast(ui, "Keine Disc eingelegt");
+            return;
+        }
+    };
+    start_mpv(&shared.player, &args);
+
+    // Wenn mpv sofort wieder zu ist, konnte die Disc nicht gelesen werden
+    let shared = shared.clone();
+    let weak = ui.as_weak();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_secs(6));
+        if !player_running(&shared.player) {
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = weak.upgrade() {
+                    show_toast(&ui, "Disc konnte nicht abgespielt werden");
+                }
+            });
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
 // Handy-Fernbedienung
 // ---------------------------------------------------------------------------
 
@@ -532,7 +683,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         "ytdl://ytsearch:chill music mix".to_string(),
                     ],
                 ),
-                6 => start_mpv(&shared.player, &["av://lavfi:mandelbrot".to_string()]),
+                3 => play_disc(&ui, &shared),
                 _ => show_toast(&ui, "Diese App kommt bald!"),
             }
         });
@@ -592,6 +743,13 @@ fn main() -> Result<(), slint::PlatformError> {
         };
         update();
         clock_timer.start(TimerMode::Repeated, Duration::from_secs(1), update);
+    }
+
+    // Laufwerk im Hintergrund beobachten
+    {
+        let shared = shared.clone();
+        let weak = ui.as_weak();
+        thread::spawn(move || watch_disc(shared, weak));
     }
 
     // Handy-Fernbedienung im Hintergrund starten
