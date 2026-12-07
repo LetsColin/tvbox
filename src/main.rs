@@ -27,6 +27,17 @@ const DISC_DEVICE: &str = "/dev/sr0";
 const DISC_APP: usize = 3;
 /// So heißt die Box in der AirPlay-Liste am iPhone
 const AIRPLAY_NAME: &str = "TV-Box";
+/// Die echte YouTube-Oberfläche für Fernseher
+const YT_TV_URL: &str = "https://www.youtube.com/tv";
+/// Damit gibt sich der Browser als Smart-TV aus (sonst zeigt YouTube die TV-Oberfläche nicht)
+const TV_USER_AGENT: &str = "Mozilla/5.0 (SMART-TV; LINUX; Tizen 6.0) AppleWebKit/537.36 (KHTML, like Gecko) 76.0.3809.146/6.0 TV Safari/537.36";
+/// Port, über den die Box den Browser fernsteuert (nur intern erreichbar)
+const CDP_PORT: u16 = 9222;
+/// Kleines Skript für die Webseite: sagt YouTube, dass nur H.264 geht (wie die Erweiterung "h264ify").
+/// Das kann der alte PC viel leichter abspielen als VP9/AV1.
+const H264_ONLY_JS: &str = "(function(){const bad=/vp0?9|av01/i;if(window.MediaSource){const o=MediaSource.isTypeSupported.bind(MediaSource);MediaSource.isTypeSupported=function(t){return !bad.test(t)&&o(t);};}const c=HTMLMediaElement.prototype.canPlayType;HTMLMediaElement.prototype.canPlayType=function(t){return bad.test(t)?'':c.call(this,t);};})();";
+/// Position der YouTube-TV-Kachel
+const YT_TV_APP: i32 = 7;
 /// Wörter, die bei Sprachbefehlen ignoriert werden
 const FILLER: &[&str] = &["bitte", "mal", "doch", "auf", "youtube", "von", "ein", "eine", "einen", "das", "die", "den", "der"];
 
@@ -86,6 +97,7 @@ struct Shared {
     yt_items: Arc<Mutex<Vec<ItemData>>>,
     tw_items: Arc<Mutex<Vec<ItemData>>>,
     disc: Arc<Mutex<Disc>>,
+    browser: Player,
 }
 
 impl Shared {
@@ -97,6 +109,7 @@ impl Shared {
             yt_items: Arc::new(Mutex::new(Vec::new())),
             tw_items: Arc::new(Mutex::new(Vec::new())),
             disc: Arc::new(Mutex::new(Disc::None)),
+            browser: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -125,6 +138,7 @@ fn apps() -> Vec<AppInfo> {
         app("Filme", "■", "Deine Filme und Serien von Jellyfin", 0x0a84ff, 0x00347a, false),
         app("Radio", "◉", "Tausende Radiosender aus aller Welt", 0xff9f0a, 0xa84300, false),
         app("AirPlay", "▲", "iPhone: Kontrollzentrum → Bildschirmsynchronisierung → TV-Box", 0x8e8e93, 0x2c2c2e, true),
+        app("YouTube TV", "▶", "Die echte YouTube-Oberfläche mit deinem Konto und deinen Abos", 0xffffff, 0x8a0a12, true),
     ]
 }
 
@@ -530,6 +544,122 @@ fn play_disc(ui: &AppWindow, shared: &Shared) {
 }
 
 // ---------------------------------------------------------------------------
+// YouTube TV (Chromium im Vollbild, ferngesteuert über das DevTools-Protokoll)
+// ---------------------------------------------------------------------------
+
+fn start_browser(shared: &Shared, url: &str) {
+    stop_player(shared);
+    let profile = std::env::var("HOME")
+        .map(|h| format!("{h}/.config/tvbox/chromium"))
+        .unwrap_or_else(|_| "/tmp/tvbox-chromium".to_string());
+    let args: Vec<String> = vec![
+        "--ozone-platform=wayland".to_string(),
+        "--kiosk".to_string(),
+        "--no-first-run".to_string(),
+        "--noerrdialogs".to_string(),
+        "--disable-translate".to_string(),
+        "--disable-session-crashed-bubble".to_string(),
+        "--autoplay-policy=no-user-gesture-required".to_string(),
+        "--ignore-gpu-blocklist".to_string(),
+        "--enable-features=VaapiVideoDecoder,VaapiVideoDecodeLinuxGL,VaapiIgnoreDriverChecks".to_string(),
+        format!("--remote-debugging-port={CDP_PORT}"),
+        format!("--user-agent={TV_USER_AGENT}"),
+        format!("--user-data-dir={profile}"),
+        url.to_string(),
+    ];
+    match Command::new("chromium").args(&args).spawn() {
+        Ok(child) => {
+            *shared.browser.lock().unwrap() = Some(child);
+            thread::spawn(cdp_session);
+        }
+        Err(e) => eprintln!("Chromium konnte nicht gestartet werden: {e}"),
+    }
+}
+
+/// Fragt Chromium nach der Adresse, über die man die Seite steuern kann
+fn cdp_page_url() -> Option<String> {
+    use std::io::Write;
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", CDP_PORT)).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    stream.write_all(b"GET /json HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n").ok()?;
+    let mut text = String::new();
+    let _ = stream.read_to_string(&mut text);
+
+    let mut rest = text.as_str();
+    while let Some(pos) = rest.find("ws://") {
+        let tail = &rest[pos..];
+        let end = tail.find('"')?;
+        let url = &tail[..end];
+        if url.contains("/devtools/page/") {
+            return Some(url.to_string());
+        }
+        rest = &tail[end..];
+    }
+    None
+}
+
+fn cdp_call<S: std::io::Read + std::io::Write>(
+    socket: &mut tungstenite::WebSocket<S>,
+    id: u32,
+    method: &str,
+    params: &str,
+) -> bool {
+    let msg = format!(r#"{{"id":{id},"method":"{method}","params":{params}}}"#);
+    socket.send(tungstenite::Message::Text(msg.into())).is_ok()
+}
+
+/// Bleibt verbunden, solange der Browser läuft, und sorgt dafür, dass YouTube H.264 liefert
+fn cdp_session() {
+    let mut url = None;
+    for _ in 0..60 {
+        if let Some(u) = cdp_page_url() {
+            url = Some(u);
+            break;
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    let Some(url) = url else {
+        return;
+    };
+    let Ok((mut socket, _)) = tungstenite::connect(url.as_str()) else {
+        return;
+    };
+    let params = format!(r#"{{"source":"{H264_ONLY_JS}"}}"#);
+    cdp_call(&mut socket, 1, "Page.addScriptToEvaluateOnNewDocument", &params);
+    cdp_call(&mut socket, 2, "Page.reload", "{}");
+    // Verbindung offen halten, sonst wird das Skript wieder entfernt
+    while socket.read().is_ok() {}
+}
+
+/// Schickt einen Tastendruck der Fernbedienung an den Browser
+fn browser_key(key: &str) {
+    let (code, name) = match key {
+        "left" => (37, "ArrowLeft"),
+        "up" => (38, "ArrowUp"),
+        "right" => (39, "ArrowRight"),
+        "down" => (40, "ArrowDown"),
+        "ok" => (13, "Enter"),
+        "back" => (27, "Escape"),
+        "playpause" => (179, "MediaPlayPause"),
+        _ => return,
+    };
+    let Some(url) = cdp_page_url() else {
+        return;
+    };
+    let Ok((mut socket, _)) = tungstenite::connect(url.as_str()) else {
+        return;
+    };
+    for (i, kind) in ["rawKeyDown", "keyUp"].iter().enumerate() {
+        let params = format!(
+            r#"{{"type":"{kind}","windowsVirtualKeyCode":{code},"nativeVirtualKeyCode":{code},"key":"{name}","code":"{name}"}}"#
+        );
+        cdp_call(&mut socket, i as u32 + 1, "Input.dispatchKeyEvent", &params);
+    }
+    let _ = socket.close(None);
+    let _ = socket.flush();
+}
+
+// ---------------------------------------------------------------------------
 // AirPlay (UxPlay)
 // ---------------------------------------------------------------------------
 
@@ -570,6 +700,17 @@ fn stop_player(shared: &Shared) {
         mpv_command(r#"{"command":["quit"]}"#);
         thread::sleep(Duration::from_millis(300));
     }
+    stop_browser(shared);
+}
+
+/// Schließt den Browser (YouTube TV)
+fn stop_browser(shared: &Shared) {
+    let mut guard = shared.browser.lock().unwrap();
+    if let Some(child) = guard.as_mut() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    *guard = None;
 }
 
 /// Fährt die Laufwerks-Lade aus
@@ -686,6 +827,9 @@ fn handle_voice(input: &str, shared: &Shared, ui: &slint::Weak<AppWindow>) -> St
             load_twitch(ui, shared);
         });
         "Twitch wird geöffnet".to_string()
+    } else if full == "youtube tv" || full == "öffne youtube tv" {
+        start_browser(shared, YT_TV_URL);
+        "YouTube TV wird geöffnet".to_string()
     } else if full == "youtube" || full == "öffne youtube" {
         stop_player(shared);
         on_ui(ui, shared, |ui, shared| open_youtube(ui, shared));
@@ -713,6 +857,16 @@ fn handle_voice(input: &str, shared: &Shared, ui: &slint::Weak<AppWindow>) -> St
 fn handle_key(key: &str, shared: &Shared, ui: &slint::Weak<AppWindow>) {
     if key == "eject" {
         eject_disc(shared);
+        return;
+    }
+    // YouTube TV ist offen (und kein Video von mpv) -> Tasten gehen an den Browser
+    if player_running(&shared.browser) && !player_running(&shared.player) {
+        if key == "home" {
+            stop_browser(shared);
+        } else {
+            let key = key.to_string();
+            thread::spawn(move || browser_key(&key));
+        }
         return;
     }
     if player_running(&shared.player) {
@@ -845,6 +999,10 @@ fn main() -> Result<(), slint::PlatformError> {
                 ),
                 3 => play_disc(&ui, &shared),
                 6 => show_toast(&ui, "Am iPhone: Kontrollzentrum → Bildschirmsynchronisierung → TV-Box"),
+                YT_TV_APP => {
+                    show_toast(&ui, "YouTube TV wird gestartet …");
+                    start_browser(&shared, YT_TV_URL);
+                }
                 _ => show_toast(&ui, "Diese App kommt bald!"),
             }
         });

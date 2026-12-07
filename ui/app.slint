@@ -26,14 +26,14 @@ component AppTile inherits Rectangle {
     in property <AppInfo> app;
     in property <bool> selected;
 
-    width: 160px;
-    height: 150px;
+    width: 140px;
+    height: 132px;
 
     Rectangle {
-        width: root.selected ? 160px : 132px;
-        height: root.selected ? 100px : 82px;
+        width: root.selected ? 140px : 116px;
+        height: root.selected ? 88px : 72px;
         x: (root.width - self.width) / 2;
-        y: (100px - self.height) / 2;
+        y: (88px - self.height) / 2;
         border-radius: 16px;
         background: @linear-gradient(135deg, root.app.color-a 0%, root.app.color-b 100%);
         drop-shadow-blur: root.selected ? 26px : 0px;
@@ -48,7 +48,7 @@ component AppTile inherits Rectangle {
             width: parent.width;
             height: parent.height;
             text: root.app.icon;
-            font-size: root.selected ? 46px : 38px;
+            font-size: root.selected ? 40px : 34px;
             color: white;
             horizontal-alignment: center;
             vertical-alignment: center;
@@ -61,10 +61,10 @@ component AppTile inherits Rectangle {
 
     Text {
         x: 0px;
-        y: 114px;
+        y: 100px;
         width: root.width;
         text: root.app.ready ? root.app.name : root.app.name + " · bald";
-        font-size: 18px;
+        font-size: 16px;
         color: root.selected ? #ffffff : #ffffff80;
         horizontal-alignment: center;
     }
