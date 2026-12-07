@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="TV-Box">
+<meta name="theme-color" content="#000000">
+<title>TV-Box Fernbedienung</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; user-select: none; -webkit-user-select: none; }
+  html, body { margin: 0; height: 100%; background: #000; color: #fff;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; overscroll-behavior: none; }
+  body { display: flex; flex-direction: column; align-items: center; padding: max(20px, env(safe-area-inset-top)) 20px 30px; gap: 22px; }
+  h1 { font-size: 17px; font-weight: 600; color: #8e8e93; margin: 6px 0 0; letter-spacing: .5px; }
+
+  .search { width: 100%; max-width: 380px; display: flex; gap: 8px; }
+  .search input { flex: 1; font-size: 17px; padding: 13px 16px; border-radius: 14px; border: none;
+    background: #1c1c1e; color: #fff; outline: none; user-select: text; -webkit-user-select: text; }
+  .search button { padding: 0 18px; }
+
+  .pad { width: 100%; max-width: 380px; aspect-ratio: 1; border-radius: 36px;
+    background: radial-gradient(circle at 50% 40%, #2c2c2e, #1c1c1e 70%);
+    position: relative; touch-action: none; box-shadow: inset 0 0 0 1px #ffffff14; }
+  .pad .hint { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    color: #ffffff30; font-size: 15px; pointer-events: none; text-align: center; padding: 30px; }
+  .pad .dot { position: absolute; width: 70px; height: 70px; margin: -35px 0 0 -35px; border-radius: 50%;
+    background: #ffffff25; opacity: 0; transition: opacity .25s; pointer-events: none; }
+  .arrow { position: absolute; color: #ffffff55; font-size: 22px; pointer-events: none; }
+
+  .row { display: flex; gap: 14px; width: 100%; max-width: 380px; }
+  button { flex: 1; border: none; border-radius: 18px; background: #1c1c1e; color: #fff;
+    font-size: 17px; font-weight: 600; padding: 18px 0; cursor: pointer; transition: background .1s, transform .1s; }
+  button:active { background: #3a3a3c; transform: scale(.96); }
+  .status { font-size: 13px; color: #8e8e93; min-height: 16px; }
+</style>
+</head>
+<body>
+  <h1>TV-BOX</h1>
+
+  <form class="search" id="search">
+    <input id="q" type="search" placeholder="Auf YouTube suchen …" autocomplete="off">
+    <button type="submit">Los</button>
+  </form>
+
+  <div class="pad" id="pad">
+    <div class="hint">Wischen zum Navigieren<br>Tippen = OK</div>
+    <div class="arrow" style="top:14px;left:50%;transform:translateX(-50%)">▲</div>
+    <div class="arrow" style="bottom:14px;left:50%;transform:translateX(-50%)">▼</div>
+    <div class="arrow" style="left:16px;top:50%;transform:translateY(-50%)">◀</div>
+    <div class="arrow" style="right:16px;top:50%;transform:translateY(-50%)">▶</div>
+    <div class="dot" id="dot"></div>
+  </div>
+
+  <div class="row">
+    <button data-key="back">‹ Zurück</button>
+    <button data-key="home">Home</button>
+    <button data-key="playpause">⏯</button>
+  </div>
+  <div class="row">
+    <button data-key="voldown">Leiser</button>
+    <button data-key="volup">Lauter</button>
+  </div>
+
+  <div class="status" id="status"></div>
+
+<script>
+  const statusEl = document.getElementById('status');
+
+  function send(key) {
+    if (navigator.vibrate) navigator.vibrate(10);
+    fetch('/key/' + key, { method: 'POST' })
+      .then(() => { statusEl.textContent = ''; })
+      .catch(() => { statusEl.textContent = 'Keine Verbindung zur TV-Box'; });
+  }
+
+  document.querySelectorAll('button[data-key]').forEach(b => {
+    b.addEventListener('click', () => send(b.dataset.key));
+  });
+
+  document.getElementById('search').addEventListener('submit', e => {
+    e.preventDefault();
+    const q = document.getElementById('q').value.trim();
+    if (!q) return;
+    fetch('/search', { method: 'POST', body: q })
+      .then(() => { statusEl.textContent = 'Suche „' + q + '“ …'; document.getElementById('q').blur(); })
+      .catch(() => { statusEl.textContent = 'Keine Verbindung zur TV-Box'; });
+  });
+
+  // Touchpad: wischen = Richtung, tippen = OK
+  const pad = document.getElementById('pad');
+  const dot = document.getElementById('dot');
+  let sx = 0, sy = 0;
+
+  function showDot(x, y) {
+    const r = pad.getBoundingClientRect();
+    dot.style.left = (x - r.left) + 'px';
+    dot.style.top = (y - r.top) + 'px';
+    dot.style.opacity = 1;
+  }
+
+  pad.addEventListener('pointerdown', e => {
+    sx = e.clientX; sy = e.clientY;
+    showDot(e.clientX, e.clientY);
+  });
+  pad.addEventListener('pointermove', e => {
+    if (e.buttons || e.pointerType === 'touch') showDot(e.clientX, e.clientY);
+  });
+  pad.addEventListener('pointerup', e => {
+    dot.style.opacity = 0;
+    const dx = e.clientX - sx, dy = e.clientY - sy;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 25) { send('ok'); return; }
+    if (Math.abs(dx) > Math.abs(dy)) send(dx > 0 ? 'right' : 'left');
+    else send(dy > 0 ? 'down' : 'up');
+  });
+</script>
+</body>
+</html>

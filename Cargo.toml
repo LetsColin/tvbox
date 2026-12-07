@@ -5,3 +5,8 @@ edition = "2024"
 
 [dependencies]
 slint = "1.19.1"
+tiny_http = "0.12"
+chrono = "0.4"
+
+[build-dependencies]
+slint-build = "1.19.1"

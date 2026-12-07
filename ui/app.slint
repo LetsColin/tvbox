@@ -1,0 +1,194 @@
+// Aussehen der TV-Box im Apple-TV-Stil
+
+export struct AppInfo {
+    name: string,
+    icon: string,
+    subtitle: string,
+    color-a: color,
+    color-b: color,
+    ready: bool,
+}
+
+// Eine einzelne App-Kachel. Die ausgewählte wird größer und bekommt einen Schatten.
+component AppTile inherits Rectangle {
+    in property <AppInfo> app;
+    in property <bool> selected;
+
+    width: 180px;
+    height: 165px;
+
+    card := Rectangle {
+        width: root.selected ? 180px : 150px;
+        height: root.selected ? 112px : 94px;
+        x: (root.width - self.width) / 2;
+        y: (112px - self.height) / 2;
+        border-radius: 16px;
+        background: @linear-gradient(135deg, root.app.color-a 0%, root.app.color-b 100%);
+        drop-shadow-blur: root.selected ? 28px : 0px;
+        drop-shadow-offset-y: root.selected ? 12px : 0px;
+        drop-shadow-color: #000000a0;
+        animate width, height, drop-shadow-blur, drop-shadow-offset-y {
+            duration: 180ms;
+            easing: ease-out;
+        }
+
+        Text {
+            width: parent.width;
+            height: parent.height;
+            text: root.app.icon;
+            font-size: root.selected ? 52px : 44px;
+            color: white;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            animate font-size {
+                duration: 180ms;
+                easing: ease-out;
+            }
+        }
+    }
+
+    Text {
+        x: 0px;
+        y: 128px;
+        width: root.width;
+        text: root.app.ready ? root.app.name : root.app.name + " · bald";
+        font-size: 20px;
+        color: root.selected ? #ffffff : #ffffff80;
+        horizontal-alignment: center;
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "TV-Box";
+    preferred-width: 1280px;
+    preferred-height: 720px;
+    background: #000000;
+
+    in property <[AppInfo]> apps;
+    in-out property <int> selected: 0;
+    in property <string> clock: "--:--";
+    in property <string> toast: "";
+    in property <string> remote-url: "";
+
+    callback launch(int);
+
+    property <AppInfo> current: root.apps[root.selected];
+
+    // Wird von der Tastatur UND von der Handy-Fernbedienung aufgerufen
+    public function nav(dir: string) {
+        if (dir == "left") {
+            root.selected = Math.max(root.selected - 1, 0);
+        } else if (dir == "right") {
+            root.selected = Math.min(root.selected + 1, root.apps.length - 1);
+        } else if (dir == "ok") {
+            root.launch(root.selected);
+        }
+    }
+
+    // Hintergrund: färbt sich passend zur ausgewählten App
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: @linear-gradient(160deg, root.current.color-a.darker(0.5) 0%, #05050a 75%);
+    }
+
+    VerticalLayout {
+        padding: 50px;
+        spacing: 0px;
+
+        // Obere Leiste mit Name und Uhrzeit
+        HorizontalLayout {
+            Text {
+                text: "TV-Box";
+                font-size: 24px;
+                font-weight: 700;
+                color: #ffffffb0;
+            }
+            Rectangle { horizontal-stretch: 1; }
+            Text {
+                text: root.clock;
+                font-size: 26px;
+                font-weight: 600;
+                color: white;
+            }
+        }
+
+        // "Top Shelf": großer Bereich mit Infos zur ausgewählten App
+        Rectangle {
+            vertical-stretch: 1;
+            VerticalLayout {
+                alignment: center;
+                spacing: 10px;
+                Text {
+                    text: root.current.name;
+                    font-size: 72px;
+                    font-weight: 800;
+                    color: white;
+                }
+                Text {
+                    text: root.current.subtitle;
+                    font-size: 26px;
+                    color: #ffffffb0;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        // Reihe mit den App-Kacheln
+        HorizontalLayout {
+            alignment: center;
+            spacing: 12px;
+            for app[i] in root.apps : AppTile {
+                app: app;
+                selected: i == root.selected;
+            }
+        }
+
+        Rectangle { height: 24px; }
+
+        Text {
+            text: root.remote-url == "" ? "" : "Fernbedienung am Handy:  " + root.remote-url;
+            font-size: 18px;
+            color: #ffffff70;
+            horizontal-alignment: center;
+        }
+    }
+
+    // Kurze Meldung unten in der Mitte
+    if root.toast != "" : Rectangle {
+        width: 520px;
+        height: 64px;
+        x: (parent.width - self.width) / 2;
+        y: parent.height - 150px;
+        border-radius: 32px;
+        background: #000000c8;
+        Text {
+            width: parent.width;
+            height: parent.height;
+            text: root.toast;
+            font-size: 24px;
+            color: white;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    // Tastatur-Steuerung
+    forward-focus: keys;
+    keys := FocusScope {
+        width: parent.width;
+        height: parent.height;
+        key-pressed(event) => {
+            if (event.text == Key.LeftArrow) {
+                root.nav("left");
+            } else if (event.text == Key.RightArrow) {
+                root.nav("right");
+            } else if (event.text == Key.Return) {
+                root.nav("ok");
+            } else {
+                return reject;
+            }
+            accept
+        }
+    }
+}
