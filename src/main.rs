@@ -38,8 +38,6 @@ const TWITCH_CLIENT_ID: &str = "kimne78kx3ncx6brgo4mv6wki5h1ko";
 const TWITCH_FORMAT: &str = "--ytdl-format=best[height<=1080][fps<=30]/best[height<=720]/best";
 /// Das Laufwerk für CDs, DVDs und Blu-rays
 const DISC_DEVICE: &str = "/dev/sr0";
-/// Position der Disc-Kachel auf dem Startbildschirm
-const DISC_APP: usize = 3;
 /// So heißt die Box in der AirPlay-Liste am iPhone
 const AIRPLAY_NAME: &str = "TV-Box";
 /// Die echte YouTube-Oberfläche für Fernseher
@@ -51,10 +49,6 @@ const CDP_PORT: u16 = 9222;
 /// Kleines Skript für die Webseite: sagt YouTube, dass nur H.264 geht (wie die Erweiterung "h264ify").
 /// Das kann der alte PC viel leichter abspielen als VP9/AV1.
 const H264_ONLY_JS: &str = "(function(){const bad=/vp0?9|av01/i;if(window.MediaSource){const o=MediaSource.isTypeSupported.bind(MediaSource);MediaSource.isTypeSupported=function(t){return !bad.test(t)&&o(t);};}const c=HTMLMediaElement.prototype.canPlayType;HTMLMediaElement.prototype.canPlayType=function(t){return bad.test(t)?'':c.call(this,t);};})();";
-/// Position der YouTube-TV-Kachel
-const YT_TV_APP: i32 = 7;
-/// Position der Einstellungen-Kachel
-const SETTINGS_APP: i32 = 8;
 /// Der Startton: ein kurzer Akkord (C-E-G-C), mit ffmpeg-Formeln erzeugt – ganz ohne Sounddatei
 const START_SOUND: &str = "av://lavfi:aevalsrc=0.22*sin(2*PI*523.25*t)*exp(-3*t)+0.2*(1+sgn(t-0.12))/2*sin(2*PI*659.25*t)*exp(-3*(t-0.12))+0.2*(1+sgn(t-0.24))/2*sin(2*PI*783.99*t)*exp(-3*(t-0.24))+0.18*(1+sgn(t-0.36))/2*sin(2*PI*1046.5*t)*exp(-2.5*(t-0.36)):d=2.4";
 /// Wörter, die bei Sprachbefehlen ignoriert werden
@@ -156,8 +150,9 @@ impl Shared {
 // Apps auf dem Startbildschirm
 // ---------------------------------------------------------------------------
 
-fn app(name: &str, icon: &str, subtitle: &str, a: u32, b: u32, ready: bool) -> AppInfo {
+fn app(id: &str, name: &str, icon: &str, subtitle: &str, a: u32, b: u32, ready: bool) -> AppInfo {
     AppInfo {
+        id: id.into(),
         name: name.into(),
         icon: icon.into(),
         subtitle: subtitle.into(),
@@ -167,18 +162,68 @@ fn app(name: &str, icon: &str, subtitle: &str, a: u32, b: u32, ready: bool) -> A
     }
 }
 
+/// Die Apps auf dem Startbildschirm. Die ersten 5 liegen im Dock, der Rest im Raster darunter.
 fn apps() -> Vec<AppInfo> {
     vec![
-        app("YouTube", "▶", "Videos entdecken, suchen und schauen", 0xff3b30, 0x8a0a12, true),
-        app("Twitch", "◆", "Deine Lieblings-Streamer live", 0x9146ff, 0x3b1d8f, true),
-        app("Musik", "♫", "Chillige Musik zum Nebenbeihören", 0xff2d92, 0x6b21d6, true),
-        app("Disc", "◎", "Keine Disc eingelegt", 0xffd60a, 0x9a6a00, true),
-        app("Filme", "■", "Deine Filme und Serien von Jellyfin", 0x0a84ff, 0x00347a, false),
-        app("Radio", "◉", "Tausende Radiosender aus aller Welt", 0xff9f0a, 0xa84300, false),
-        app("AirPlay", "▲", "iPhone: Kontrollzentrum → Bildschirmsynchronisierung → TV-Box", 0x8e8e93, 0x2c2c2e, true),
-        app("YouTube TV", "▶", "Die echte YouTube-Oberfläche mit deinem Konto und deinen Abos", 0xffffff, 0x8a0a12, true),
-        app("Einstellungen", "⚙", "IP-Adresse, Updates, Startton, Neustart und Ausschalten", 0x8e8e93, 0x3a3a3c, true),
+        // Dock
+        app("youtube", "YouTube", "▶", "Videos entdecken, suchen und schauen", 0xff3b30, 0x8a0a12, true),
+        app("youtube-tv", "YouTube TV", "▶", "Die echte YouTube-Oberfläche mit deinem Konto und deinen Abos", 0xe5e5ea, 0xff3b30, true),
+        app("twitch", "Twitch", "◆", "Deine Lieblings-Streamer live", 0x9146ff, 0x3b1d8f, true),
+        app("musik", "Musik", "♫", "Chillige Musik zum Nebenbeihören", 0xff2d92, 0x6b21d6, true),
+        app("airplay", "AirPlay", "▲", "iPhone: Kontrollzentrum → Bildschirmsynchronisierung → TV-Box", 0x8e8e93, 0x2c2c2e, true),
+        // Raster
+        app("disc", "Disc", "◎", "Keine Disc eingelegt", 0xffd60a, 0x9a6a00, true),
+        app("filme", "Filme", "■", "Deine Filme und Serien von Jellyfin", 0x0a84ff, 0x00347a, false),
+        app("radio", "Radio", "◉", "Tausende Radiosender aus aller Welt", 0xff9f0a, 0xa84300, false),
+        app("einstellungen", "Einstellungen", "⚙", "IP-Adresse, Updates, Startton, Neustart und Ausschalten", 0x8e8e93, 0x3a3a3c, true),
     ]
+}
+
+/// Position einer App auf dem Startbildschirm
+fn app_index(ui: &AppWindow, id: &str) -> Option<usize> {
+    let apps = ui.get_apps();
+    (0..apps.row_count()).find(|&i| apps.row_data(i).is_some_and(|a| a.id.as_str() == id))
+}
+
+/// Begrüßung je nach Tageszeit, mit dem Namen des Benutzers
+fn greeting_text() -> String {
+    use chrono::Timelike;
+    let hour = chrono::Local::now().hour();
+    let part = match hour {
+        5..=10 => "Guten Morgen",
+        11..=17 => "Guten Tag",
+        _ => "Guten Abend",
+    };
+    let name = std::env::var("USER").unwrap_or_default();
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) => format!("{part}, {}{}", first.to_uppercase(), chars.as_str()),
+        None => part.to_string(),
+    }
+}
+
+/// Datum auf Deutsch, z. B. "Dienstag, 8. Dezember"
+fn date_text() -> String {
+    use chrono::Datelike;
+    let now = chrono::Local::now();
+    let weekdays = ["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"];
+    let months = [
+        "Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober", "November",
+        "Dezember",
+    ];
+    format!(
+        "{}, {}. {}",
+        weekdays[now.weekday().num_days_from_monday() as usize],
+        now.day(),
+        months[now.month0() as usize]
+    )
+}
+
+fn network_text() -> String {
+    match local_ip() {
+        Some(ip) => format!("LAN · {ip}"),
+        None => "Kein Netzwerk".to_string(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -914,16 +959,20 @@ fn disc_name(disc: Disc) -> &'static str {
 
 /// Wird aufgerufen, wenn eine Disc eingelegt oder herausgenommen wurde (UI-Thread)
 fn disc_changed(ui: &AppWindow, disc: Disc) {
+    let Some(index) = app_index(ui, "disc") else {
+        return;
+    };
     let apps = ui.get_apps();
-    if let Some(mut info) = apps.row_data(DISC_APP) {
+    if let Some(mut info) = apps.row_data(index) {
         info.subtitle = disc_text(disc).into();
-        apps.set_row_data(DISC_APP, info);
+        apps.set_row_data(index, info);
     }
     if disc != Disc::None {
         show_toast(ui, &format!("{} erkannt", disc_name(disc)));
         // Auf dem Startbildschirm direkt die Disc-Kachel auswählen
         if ui.get_screen() == 0 {
-            ui.set_selected(DISC_APP as i32);
+            ui.set_home_area(1);
+            ui.set_selected(index as i32);
         }
     }
 }
@@ -1639,6 +1688,30 @@ fn quit_app(shared: &Shared) {
     });
 }
 
+/// Kopiert Schriftarten aus dem Projektordner (fonts/*.ttf) in die Schriften des Benutzers
+fn install_fonts(repo: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(repo.join("fonts")) else {
+        return;
+    };
+    let Ok(home) = std::env::var("HOME") else {
+        return;
+    };
+    let target = PathBuf::from(home).join(".local/share/fonts");
+    let _ = std::fs::create_dir_all(&target);
+    let mut copied = false;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|e| e == "ttf" || e == "otf") {
+            if let Some(name) = path.file_name() {
+                copied |= std::fs::copy(&path, target.join(name)).is_ok();
+            }
+        }
+    }
+    if copied {
+        let _ = Command::new("fc-cache").arg("-f").status();
+    }
+}
+
 /// Holt die neue Version von GitHub, baut sie und startet das Menü neu
 fn run_update(shared: Shared, ui: slint::Weak<AppWindow>) {
     if shared.updating.swap(true, Ordering::SeqCst) {
@@ -1696,6 +1769,7 @@ fn run_update(shared: Shared, ui: slint::Weak<AppWindow>) {
             return;
         }
 
+        install_fonts(&repo);
         set_settings_status(&ui, "Update fertig – das Menü startet neu …");
         thread::sleep(Duration::from_secs(2));
         quit_app(&shared);
@@ -1913,13 +1987,18 @@ fn main() -> Result<(), slint::PlatformError> {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
-            match index {
-                0 => open_youtube(&ui, &shared),
-                1 => {
+            let id = ui
+                .get_apps()
+                .row_data(index as usize)
+                .map(|a| a.id.to_string())
+                .unwrap_or_default();
+            match id.as_str() {
+                "youtube" => open_youtube(&ui, &shared),
+                "twitch" => {
                     ui.set_screen(2);
                     load_twitch(&ui, &shared);
                 }
-                2 => start_mpv(
+                "musik" => start_mpv(
                     &shared.player,
                     &[
                         "--force-window=yes".to_string(),
@@ -1927,14 +2006,34 @@ fn main() -> Result<(), slint::PlatformError> {
                         "ytdl://ytsearch:chill music mix".to_string(),
                     ],
                 ),
-                3 => play_disc(&ui, &shared),
-                6 => show_toast(&ui, "Am iPhone: Kontrollzentrum → Bildschirmsynchronisierung → TV-Box"),
-                YT_TV_APP => {
+                "disc" => play_disc(&ui, &shared),
+                "airplay" => show_toast(&ui, "Am iPhone: Kontrollzentrum → Bildschirmsynchronisierung → TV-Box"),
+                "youtube-tv" => {
                     show_toast(&ui, "YouTube TV wird gestartet …");
                     start_browser(&shared, YT_TV_URL);
                 }
-                SETTINGS_APP => open_settings(&ui, &shared),
+                "einstellungen" => open_settings(&ui, &shared),
                 _ => show_toast(&ui, "Diese App kommt bald!"),
+            }
+        });
+    }
+
+    // Glas-Knöpfe oben rechts
+    {
+        let shared = shared.clone();
+        let weak = ui.as_weak();
+        ui.on_pill(move |index| {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            match index {
+                0 => show_toast(&ui, "Eingänge am Fernseher wechseln – kommt mit dem RS-232-Kabel"),
+                1 => {
+                    let text = network_text();
+                    ui.set_network_text(text.clone().into());
+                    show_toast(&ui, &format!("Verbunden über {text}"));
+                }
+                _ => open_settings(&ui, &shared),
             }
         });
     }
@@ -2016,9 +2115,17 @@ fn main() -> Result<(), slint::PlatformError> {
     let clock_timer = Timer::default();
     {
         let weak = ui.as_weak();
+        let ticks = std::cell::Cell::new(0u32);
         let update = move || {
             if let Some(ui) = weak.upgrade() {
                 ui.set_clock(chrono::Local::now().format("%H:%M").to_string().into());
+                // Begrüßung, Datum und Netzwerk reichen alle 30 Sekunden
+                if ticks.get() % 30 == 0 {
+                    ui.set_greeting(greeting_text().into());
+                    ui.set_date_text(date_text().into());
+                    ui.set_network_text(network_text().into());
+                }
+                ticks.set(ticks.get() + 1);
             }
         };
         update();

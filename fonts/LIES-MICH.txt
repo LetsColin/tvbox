@@ -1,0 +1,16 @@
+Schriftart "Outfit" (frei lizenziert, SIL Open Font License)
+
+1. Auf https://fonts.google.com/specimen/Outfit auf "Get font" und dann "Download all" klicken.
+2. Die ZIP-Datei entpacken. Im Ordner "static" liegen die einzelnen Schriftschnitte.
+3. Diese Dateien hierher (in diesen Ordner "fonts") kopieren:
+     Outfit-ExtraLight.ttf   (für die große Uhr)
+     Outfit-Light.ttf        (für die großen App-Namen)
+     Outfit-Regular.ttf
+     Outfit-Medium.ttf
+   Die Lizenzdatei OFL.txt am besten mit dazulegen.
+4. git add / commit / push wie immer.
+
+Auf der Box passiert der Rest automatisch beim nächsten "Update installieren"
+(die Schriften werden nach ~/.local/share/fonts kopiert).
+
+Ohne diese Dateien funktioniert das Menü trotzdem – es nimmt dann die Standardschrift.

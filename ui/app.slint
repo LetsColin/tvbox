@@ -1,6 +1,7 @@
 // Aussehen der TV-Box im Apple-TV-Stil
 
 export struct AppInfo {
+    id: string,
     name: string,
     icon: string,
     subtitle: string,
@@ -19,7 +20,86 @@ export struct MediaItem {
 }
 
 // ---------------------------------------------------------------------------
-// Startbildschirm: App-Kachel
+// Startbildschirm im Apple-TV-4K-Stil: App-Kachel
+// ---------------------------------------------------------------------------
+
+component HomeTile inherits Rectangle {
+    in property <AppInfo> app;
+    in property <bool> focused;
+    in property <length> tile-w;
+    in property <length> tile-h;
+
+    width: root.tile-w;
+    height: root.tile-h + 40px;
+
+    // Die ausgewählte Kachel wird leicht größer (federnd)
+    Rectangle {
+        width: root.focused ? root.tile-w * 1.08 : root.tile-w;
+        height: root.focused ? root.tile-h * 1.08 : root.tile-h;
+        x: (root.tile-w - self.width) / 2;
+        y: (root.tile-h - self.height) / 2;
+        border-radius: 18px;
+        background: @linear-gradient(135deg, root.app.color-a 0%, root.app.color-b 100%);
+        animate width, height {
+            duration: 260ms;
+            easing: cubic-bezier(0.2, 1.4, 0.4, 1);
+        }
+
+        Text {
+            width: parent.width;
+            height: parent.height;
+            text: root.app.icon;
+            font-size: parent.height * 0.42;
+            color: white;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    // Name nur unter der ausgewählten Kachel
+    Text {
+        x: 0px;
+        y: root.tile-h + 14px;
+        width: root.tile-w;
+        text: root.app.ready ? root.app.name : root.app.name + " · bald";
+        font-family: "Outfit";
+        font-size: 17px;
+        font-weight: 500;
+        color: white;
+        horizontal-alignment: center;
+        opacity: root.focused ? 1 : 0;
+        animate opacity { duration: 150ms; }
+    }
+}
+
+// Glas-Knopf oben rechts
+component Pill inherits Rectangle {
+    in property <string> label;
+    in property <bool> focused;
+
+    height: 44px;
+    width: pill-text.preferred-width + 40px;
+    border-radius: 22px;
+    background: root.focused ? #ffffff : #ffffff1f;
+    border-width: root.focused ? 0px : 1px;
+    border-color: #ffffff30;
+    animate background { duration: 150ms; }
+
+    pill-text := Text {
+        x: 20px;
+        width: self.preferred-width;
+        height: parent.height;
+        vertical-alignment: center;
+        text: root.label;
+        font-family: "Outfit";
+        font-size: 17px;
+        font-weight: 500;
+        color: root.focused ? #000000 : #ffffff;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Startbildschirm: App-Kachel (alte Version, nicht mehr benutzt)
 // ---------------------------------------------------------------------------
 
 component AppTile inherits Rectangle {
@@ -377,6 +457,36 @@ export component AppWindow inherits Window {
     in property <string> clock: "--:--";
     in property <string> toast: "";
     in property <string> remote-url: "";
+    in property <string> greeting: "Hallo";
+    in property <string> date-text: "";
+    in property <string> network-text: "Netzwerk";
+    // 0 = Knöpfe oben, 1 = Kacheln
+    in-out property <int> home-area: 1;
+    in-out property <int> pill-sel: 0;
+    callback pill(int);
+
+    // Maße des Startbildschirms
+    property <int> columns: 5;
+    property <length> tile-w: 196px;
+    property <length> tile-h: 110px;
+    property <length> tile-gap: 24px;
+    property <length> row-h: 165px;
+    property <length> grid-w: root.columns * root.tile-w + (root.columns - 1) * root.tile-gap;
+    property <length> start-x: (root.width - root.grid-w) / 2;
+    property <length> dock-y: root.height - 210px;
+    property <int> sel-row: Math.floor(root.selected / root.columns);
+    // Wie weit der Startbildschirm nach oben geschoben ist (beim Raster unter dem Dock)
+    property <length> home-scroll: (root.home-area == 0 || root.sel-row == 0) ? 0px : -(350px + (root.sel-row - 1) * root.row-h);
+
+    pure function tile-x(i: int) -> length {
+        return root.start-x + (i - Math.floor(i / root.columns) * root.columns) * (root.tile-w + root.tile-gap);
+    }
+    pure function tile-y(i: int) -> length {
+        if (i < root.columns) {
+            return root.dock-y + 26px;
+        }
+        return root.dock-y + 26px + root.tile-h + 90px + (Math.floor(i / root.columns) - 1) * root.row-h;
+    }
 
     // 0 = Start, 1 = YouTube, 2 = Twitch
     in-out property <int> screen: 0;
@@ -446,10 +556,40 @@ export component AppWindow inherits Window {
     }
 
     function home-nav(dir: string) {
+        // Knöpfe oben rechts
+        if (root.home-area == 0) {
+            if (dir == "left") {
+                root.pill-sel = Math.max(0, root.pill-sel - 1);
+            } else if (dir == "right") {
+                root.pill-sel = Math.min(2, root.pill-sel + 1);
+            } else if (dir == "down") {
+                root.home-area = 1; // zurück zur zuletzt gewählten Kachel
+            } else if (dir == "ok") {
+                root.pill(root.pill-sel);
+            }
+            return;
+        }
+        // Kacheln: immer genau eine Spalte bzw. Reihe weiter
         if (dir == "left") {
-            root.selected = Math.max(root.selected - 1, 0);
+            if (root.selected - root.sel-row * root.columns > 0) {
+                root.selected -= 1;
+            }
         } else if (dir == "right") {
-            root.selected = Math.min(root.selected + 1, root.apps.length - 1);
+            if (root.selected - root.sel-row * root.columns < root.columns - 1 && root.selected + 1 < root.apps.length) {
+                root.selected += 1;
+            }
+        } else if (dir == "up") {
+            if (root.sel-row == 0) {
+                root.home-area = 0;
+            } else {
+                root.selected -= root.columns;
+            }
+        } else if (dir == "down") {
+            if (root.selected + root.columns < root.apps.length) {
+                root.selected += root.columns;
+            } else if (root.sel-row < Math.floor((root.apps.length - 1) / root.columns)) {
+                root.selected = root.apps.length - 1;
+            }
         } else if (dir == "ok") {
             root.launch(root.selected);
         }
@@ -530,79 +670,147 @@ export component AppWindow inherits Window {
         }
     }
 
-    // ----- Startbildschirm -----
+    // ----- Startbildschirm (Apple-TV-4K-Stil) -----
     Rectangle {
         visible: root.screen == 0 && !root.video-active;
         width: parent.width;
         height: parent.height;
+        background: #000000;
 
-        // Hintergrund färbt sich passend zur ausgewählten App
-        Rectangle {
+        home := Rectangle {
+            y: root.home-scroll;
             width: parent.width;
             height: parent.height;
-            background: @linear-gradient(160deg, root.current.color-a.darker(0.5) 0%, #05050a 75%);
-        }
+            animate y {
+                duration: 380ms;
+                easing: ease-out;
+            }
 
-        VerticalLayout {
-            width: parent.width;
-            height: parent.height;
-            padding: 50px;
-            spacing: 0px;
-
-            HorizontalLayout {
+            // Oben links: Begrüßung, große dünne Uhr, Datum
+            VerticalLayout {
+                x: 60px;
+                y: 36px;
+                width: self.preferred-width;
+                height: self.preferred-height;
+                alignment: start;
+                spacing: 0px;
                 Text {
-                    text: "TV-Box";
-                    font-size: 24px;
-                    font-weight: 700;
-                    color: #ffffffb0;
+                    text: root.greeting;
+                    font-family: "Outfit";
+                    font-size: 22px;
+                    font-weight: 400;
+                    color: #ffffffa0;
                 }
-                Rectangle { horizontal-stretch: 1; }
                 Text {
                     text: root.clock;
-                    font-size: 26px;
-                    font-weight: 600;
+                    font-family: "Outfit";
+                    font-size: 76px;
+                    font-weight: 200;
                     color: white;
                 }
+                Text {
+                    text: root.date-text;
+                    font-family: "Outfit";
+                    font-size: 20px;
+                    font-weight: 400;
+                    color: #ffffffa0;
+                }
             }
 
-            // "Top Shelf" mit Infos zur ausgewählten App
+            // Oben rechts: Glas-Knöpfe
+            pills := HorizontalLayout {
+                x: parent.width - self.preferred-width - 60px;
+                y: 44px;
+                width: self.preferred-width;
+                height: 44px;
+                spacing: 12px;
+                Pill {
+                    label: "Quellen";
+                    focused: root.home-area == 0 && root.pill-sel == 0;
+                }
+                Pill {
+                    label: root.network-text;
+                    focused: root.home-area == 0 && root.pill-sel == 1;
+                }
+                Pill {
+                    label: "Einstellungen";
+                    focused: root.home-area == 0 && root.pill-sel == 2;
+                }
+            }
+
+            // Farbiges Leuchten + großer Name der ausgewählten Dock-App
             Rectangle {
-                vertical-stretch: 1;
-                VerticalLayout {
-                    alignment: center;
-                    spacing: 10px;
-                    Text {
-                        text: root.current.name;
-                        font-size: 72px;
-                        font-weight: 800;
-                        color: white;
-                    }
-                    Text {
-                        text: root.current.subtitle;
-                        font-size: 26px;
-                        color: #ffffffb0;
-                        wrap: word-wrap;
-                    }
-                }
+                x: root.start-x - 80px;
+                y: root.dock-y - 200px;
+                width: 640px;
+                height: 260px;
+                opacity: root.home-area == 1 && root.sel-row == 0 ? 1 : 0;
+                background: @radial-gradient(circle, root.current.color-a.transparentize(0.6) 0%, #00000000 70%);
+                animate opacity { duration: 300ms; }
             }
-
-            HorizontalLayout {
-                alignment: center;
-                spacing: 8px;
-                for app[i] in root.apps : AppTile {
-                    app: app;
-                    selected: i == root.selected;
-                }
-            }
-
-            Rectangle { height: 24px; }
-
             Text {
-                text: root.remote-url == "" ? "" : "Fernbedienung am Handy:  " + root.remote-url;
-                font-size: 18px;
-                color: #ffffff70;
-                horizontal-alignment: center;
+                x: root.start-x;
+                y: root.dock-y - 96px;
+                text: root.current.name;
+                font-family: "Outfit";
+                font-size: 56px;
+                font-weight: 300;
+                color: white;
+                opacity: root.home-area == 1 && root.sel-row == 0 ? 1 : 0;
+                animate opacity { duration: 200ms; }
             }
+
+            // Dock: leicht hellere, abgerundete Leiste
+            Rectangle {
+                x: root.start-x - 28px;
+                y: root.dock-y;
+                width: root.grid-w + 56px;
+                height: root.tile-h + 80px;
+                border-radius: 34px;
+                background: #ffffff10;
+                border-width: 1px;
+                border-color: #ffffff12;
+            }
+
+            // Ein einziges Glas-Feld, das von Kachel zu Kachel springt
+            Rectangle {
+                x: root.tile-x(root.selected) - 14px;
+                y: root.tile-y(root.selected) - 14px;
+                width: root.tile-w + 28px;
+                height: root.tile-h + 28px;
+                border-radius: 26px;
+                background: #ffffff1c;
+                border-width: 1px;
+                border-color: #ffffff45;
+                opacity: root.home-area == 1 ? 1 : 0;
+                animate x, y {
+                    duration: 420ms;
+                    easing: cubic-bezier(0.25, 1.35, 0.4, 1);
+                }
+                animate opacity { duration: 150ms; }
+            }
+
+            // Alle Apps: die ersten im Dock, der Rest im Raster darunter
+            for app[i] in root.apps : HomeTile {
+                x: root.tile-x(i);
+                y: root.tile-y(i);
+                app: app;
+                tile-w: root.tile-w;
+                tile-h: root.tile-h;
+                focused: root.home-area == 1 && i == root.selected;
+            }
+        }
+
+        // Hinweis ganz unten
+        Text {
+            x: 0px;
+            y: parent.height - 30px;
+            width: parent.width;
+            text: root.remote-url == "" ? "" : "Fernbedienung am Handy:  " + root.remote-url;
+            font-size: 15px;
+            color: #ffffff40;
+            horizontal-alignment: center;
+            opacity: root.home-scroll == 0px ? 1 : 0;
         }
     }
 
