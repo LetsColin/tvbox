@@ -9,16 +9,17 @@
 <meta name="theme-color" content="#000000">
 <title>TV-Box Fernbedienung</title>
 <style>
-  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; user-select: none; -webkit-user-select: none; }
-  html, body { margin: 0; height: 100%; background: #000; color: #fff;
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; user-select: none; -webkit-user-select: none;
+      -webkit-touch-callout: none; }
+  html, body { margin: 0; min-height: 100%; background: #000; color: #fff;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; overscroll-behavior: none; }
-  body { display: flex; flex-direction: column; align-items: center; padding: max(20px, env(safe-area-inset-top)) 20px 30px; gap: 22px; }
+  body { display: flex; flex-direction: column; align-items: center; padding: max(20px, env(safe-area-inset-top)) 20px 30px; gap: 18px; }
   h1 { font-size: 17px; font-weight: 600; color: #8e8e93; margin: 6px 0 0; letter-spacing: .5px; }
 
   .search { width: 100%; max-width: 380px; display: flex; gap: 8px; }
   .search input { flex: 1; font-size: 17px; padding: 13px 16px; border-radius: 14px; border: none;
     background: #1c1c1e; color: #fff; outline: none; user-select: text; -webkit-user-select: text; }
-  .search button { padding: 0 18px; }
+  .search button { flex: 0 0 auto; padding: 0 18px; }
 
   .pad { width: 100%; max-width: 380px; aspect-ratio: 1; border-radius: 36px;
     background: radial-gradient(circle at 50% 40%, #2c2c2e, #1c1c1e 70%);
@@ -33,29 +34,27 @@
   button { flex: 1; border: none; border-radius: 18px; background: #1c1c1e; color: #fff;
     font-size: 17px; font-weight: 600; padding: 18px 0; cursor: pointer; transition: background .1s, transform .1s; }
   button:active { background: #3a3a3c; transform: scale(.96); }
-  .status { font-size: 13px; color: #8e8e93; min-height: 16px; }
-  .voice input { background: #2c2c2e; box-shadow: inset 0 0 0 1px #0a84ff80; }
-  .voice button { background: #0a84ff; }
-  .examples { font-size: 12px; color: #636366; margin-top: -14px; text-align: center; max-width: 380px; }
+
+  /* Siri-Taste: gedrückt halten zum Sprechen */
+  #mic { touch-action: none; }
+  #mic.on { background: #0a84ff; transform: scale(1.04); box-shadow: 0 0 0 6px #0a84ff40; }
+  #mic.off { color: #8e8e93; }
+
+  .status { font-size: 14px; color: #8e8e93; min-height: 18px; text-align: center; max-width: 380px; }
+  .status.live { color: #fff; font-size: 17px; font-weight: 600; }
+
+  .setup { display: none; width: 100%; max-width: 380px; background: #1c1c1e; border-radius: 18px; padding: 16px 18px;
+    font-size: 14px; line-height: 1.45; color: #d1d1d6; }
+  .setup.show { display: block; }
+  .setup b { color: #fff; }
+  .setup a { color: #0a84ff; }
+  .setup ol { padding-left: 20px; margin: 8px 0; }
+  .fallback { display: none; }
+  .fallback.show { display: flex; }
 </style>
 </head>
 <body>
   <h1>TV-BOX</h1>
-
-  <form class="search voice" id="voice">
-    <input id="v" type="search" placeholder="Sprachbefehl – tippe auf 🎤 der Tastatur" autocomplete="off">
-    <button type="submit">Los</button>
-  </form>
-  <div class="examples">z. B. „Spiel lofi Musik“ · „Twitch Papaplatte“ · „Pause“ · „Lauter“ · „Stopp“</div>
-
-  <form class="search" id="search">
-    <input id="q" type="search" placeholder="Auf YouTube suchen …" autocomplete="off">
-    <button type="submit">Los</button>
-  </form>
-  <form class="search" id="twitch">
-    <input id="tw" type="search" placeholder="Twitch-Kanal ansehen …" autocomplete="off" autocapitalize="off">
-    <button type="submit">▶</button>
-  </form>
 
   <div class="pad" id="pad">
     <div class="hint">Wischen zum Navigieren<br>Tippen = OK</div>
@@ -66,10 +65,15 @@
     <div class="dot" id="dot"></div>
   </div>
 
+  <div class="status" id="status"></div>
+
   <div class="row">
     <button data-key="back">‹ Zurück</button>
     <button data-key="home">Home</button>
+  </div>
+  <div class="row">
     <button data-key="playpause">⏯</button>
+    <button id="mic">🎤 Halten</button>
   </div>
   <div class="row">
     <button data-key="voldown">Leiser</button>
@@ -77,20 +81,129 @@
     <button data-key="eject">⏏ Disc</button>
   </div>
 
-  <div class="status" id="status"></div>
+  <div class="setup" id="setup">
+    <b>Sprachtaste einrichten (einmalig)</b><br>
+    Das iPhone gibt das Mikrofon nur auf verschlüsselten Seiten frei. So geht's:
+    <ol>
+      <li><a id="caLink" href="/ca.crt">Zertifikat der TV-Box laden</a> und „Zulassen“ tippen</li>
+      <li>Einstellungen → Allgemein → VPN und Geräteverwaltung → <b>TV-Box CA</b> → Installieren</li>
+      <li>Einstellungen → Allgemein → Info → Zertifikatsvertrauenseinstellungen → <b>TV-Box CA</b> einschalten</li>
+      <li><a id="httpsLink" href="#">Fernbedienung verschlüsselt öffnen</a> und dort zum Home-Bildschirm hinzufügen</li>
+    </ol>
+    Bis dahin kannst du unten tippen oder diktieren:
+  </div>
+  <form class="search fallback" id="voice">
+    <input id="v" type="search" placeholder="Sprachbefehl – z. B. Spiel lofi Musik" autocomplete="off">
+    <button type="submit">Los</button>
+  </form>
+
+  <form class="search" id="search">
+    <input id="q" type="search" placeholder="Auf YouTube suchen …" autocomplete="off">
+    <button type="submit">Los</button>
+  </form>
+  <form class="search" id="twitch">
+    <input id="tw" type="search" placeholder="Twitch-Kanal ansehen …" autocomplete="off" autocapitalize="off">
+    <button type="submit">▶</button>
+  </form>
 
 <script>
   const statusEl = document.getElementById('status');
+  const HTTPS_PORT = 8443;
+
+  function setStatus(text, live) {
+    statusEl.textContent = text;
+    statusEl.classList.toggle('live', !!live);
+  }
 
   function send(key) {
     if (navigator.vibrate) navigator.vibrate(10);
     fetch('/key/' + key, { method: 'POST' })
-      .then(() => { statusEl.textContent = ''; })
-      .catch(() => { statusEl.textContent = 'Keine Verbindung zur TV-Box'; });
+      .then(() => setStatus(''))
+      .catch(() => setStatus('Keine Verbindung zur TV-Box'));
+  }
+
+  function sendVoice(text) {
+    setStatus('„' + text + '“ …', true);
+    fetch('/voice', { method: 'POST', body: text })
+      .then(r => r.text())
+      .then(answer => setStatus('✓ ' + answer))
+      .catch(() => setStatus('Keine Verbindung zur TV-Box'));
   }
 
   document.querySelectorAll('button[data-key]').forEach(b => {
     b.addEventListener('click', () => send(b.dataset.key));
+  });
+
+  // ----- Sprachtaste wie bei der Siri Remote: halten = zuhören, loslassen = ausführen -----
+  const mic = document.getElementById('mic');
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+
+  if (window.isSecureContext && SR) {
+    let rec = null;
+    let heard = '';
+
+    const start = e => {
+      e.preventDefault();
+      if (rec) return;
+      heard = '';
+      rec = new SR();
+      rec.lang = 'de-DE';
+      rec.interimResults = true;
+      rec.continuous = true;
+      rec.onresult = ev => {
+        let t = '';
+        for (const r of ev.results) t += r[0].transcript;
+        heard = t;
+        setStatus('🎤 ' + t, true);
+      };
+      rec.onerror = ev => {
+        if (ev.error !== 'aborted' && ev.error !== 'no-speech') setStatus('Spracherkennung: ' + ev.error);
+      };
+      rec.onend = () => {
+        mic.classList.remove('on');
+        rec = null;
+        const t = heard.trim();
+        if (t) sendVoice(t); else setStatus('Nichts gehört');
+      };
+      try {
+        rec.start();
+        mic.classList.add('on');
+        setStatus('🎤 Ich höre zu …', true);
+        if (navigator.vibrate) navigator.vibrate(20);
+      } catch (err) {
+        rec = null;
+        setStatus('Mikrofon nicht verfügbar');
+      }
+    };
+    const stop = e => {
+      e.preventDefault();
+      if (rec) rec.stop();
+    };
+    mic.addEventListener('pointerdown', start);
+    mic.addEventListener('pointerup', stop);
+    mic.addEventListener('pointercancel', stop);
+    mic.addEventListener('pointerleave', stop);
+    mic.addEventListener('contextmenu', e => e.preventDefault());
+  } else {
+    // Unverschlüsselt: Anleitung + Textfeld anzeigen
+    mic.classList.add('off');
+    const host = location.hostname;
+    document.getElementById('httpsLink').href = 'https://' + host + ':' + HTTPS_PORT + '/';
+    document.getElementById('caLink').href = 'http://' + host + ':8080/ca.crt';
+    mic.addEventListener('click', () => {
+      document.getElementById('setup').classList.toggle('show');
+      document.getElementById('voice').classList.add('show');
+    });
+  }
+
+  document.getElementById('voice').addEventListener('submit', e => {
+    e.preventDefault();
+    const input = document.getElementById('v');
+    const text = input.value.trim();
+    if (!text) return;
+    input.value = '';
+    input.blur();
+    sendVoice(text);
   });
 
   document.getElementById('search').addEventListener('submit', e => {
@@ -98,8 +211,8 @@
     const q = document.getElementById('q').value.trim();
     if (!q) return;
     fetch('/search', { method: 'POST', body: q })
-      .then(() => { statusEl.textContent = 'Suche „' + q + '“ – Ergebnisse auf dem Fernseher'; document.getElementById('q').blur(); })
-      .catch(() => { statusEl.textContent = 'Keine Verbindung zur TV-Box'; });
+      .then(() => { setStatus('Suche „' + q + '“ – Ergebnisse auf dem Fernseher'); document.getElementById('q').blur(); })
+      .catch(() => setStatus('Keine Verbindung zur TV-Box'));
   });
 
   document.getElementById('twitch').addEventListener('submit', e => {
@@ -107,23 +220,11 @@
     const name = document.getElementById('tw').value.trim();
     if (!name) return;
     fetch('/twitch', { method: 'POST', body: name })
-      .then(() => { statusEl.textContent = 'Starte Twitch: ' + name + ' …'; document.getElementById('tw').blur(); })
-      .catch(() => { statusEl.textContent = 'Keine Verbindung zur TV-Box'; });
+      .then(() => { setStatus('Starte Twitch: ' + name + ' …'); document.getElementById('tw').blur(); })
+      .catch(() => setStatus('Keine Verbindung zur TV-Box'));
   });
 
-  // Sprachbefehl (Text kommt vom Diktieren der iPhone-Tastatur)
-  document.getElementById('voice').addEventListener('submit', e => {
-    e.preventDefault();
-    const input = document.getElementById('v');
-    const text = input.value.trim();
-    if (!text) return;
-    fetch('/voice', { method: 'POST', body: text })
-      .then(r => r.text())
-      .then(answer => { statusEl.textContent = '✓ ' + answer; input.value = ''; input.blur(); })
-      .catch(() => { statusEl.textContent = 'Keine Verbindung zur TV-Box'; });
-  });
-
-  // Touchpad: wischen = Richtung, tippen = OK
+  // ----- Touchpad: wischen = Richtung, tippen = OK -----
   const pad = document.getElementById('pad');
   const dot = document.getElementById('dot');
   let sx = 0, sy = 0;
@@ -145,8 +246,7 @@
   pad.addEventListener('pointerup', e => {
     dot.style.opacity = 0;
     const dx = e.clientX - sx, dy = e.clientY - sy;
-    const dist = Math.hypot(dx, dy);
-    if (dist < 25) { send('ok'); return; }
+    if (Math.hypot(dx, dy) < 25) { send('ok'); return; }
     if (Math.abs(dx) > Math.abs(dy)) send(dx > 0 ? 'right' : 'left');
     else send(dy > 0 ? 'down' : 'up');
   });

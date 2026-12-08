@@ -15,6 +15,8 @@ slint::include_modules!();
 const MPV_SOCKET: &str = "/tmp/tvbox-mpv.sock";
 /// Port der Handy-Fernbedienung
 const REMOTE_PORT: u16 = 8080;
+/// Verschlüsselte Fernbedienung (nötig fürs Mikrofon am iPhone)
+const REMOTE_HTTPS_PORT: u16 = 8443;
 /// Die Webseite für die Handy-Fernbedienung
 const REMOTE_HTML: &str = include_str!("remote.html");
 /// Hier werden Vorschaubilder zwischengespeichert
@@ -98,6 +100,7 @@ struct Shared {
     tw_items: Arc<Mutex<Vec<ItemData>>>,
     disc: Arc<Mutex<Disc>>,
     browser: Player,
+    airplay: Player,
 }
 
 impl Shared {
@@ -110,6 +113,7 @@ impl Shared {
             tw_items: Arc::new(Mutex::new(Vec::new())),
             disc: Arc::new(Mutex::new(Disc::None)),
             browser: Arc::new(Mutex::new(None)),
+            airplay: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -664,23 +668,45 @@ fn browser_key(key: &str) {
 // ---------------------------------------------------------------------------
 
 /// Hält den AirPlay-Empfänger am Laufen. Sobald das iPhone spiegelt, erscheint das Bild im Vollbild.
-fn run_airplay() {
+fn run_airplay(shared: Shared) {
     loop {
+        // -nofreeze: Fenster schließen, wenn das iPhone weg ist (statt eingefrorenem Bild)
+        // -nohold: ein neues iPhone darf die Verbindung übernehmen
         let child = Command::new("uxplay")
-            .args(["-n", AIRPLAY_NAME, "-nh", "-fs", "-vs", "waylandsink", "-as", "alsasink"])
+            .args([
+                "-n", AIRPLAY_NAME, "-nh", "-fs", "-nofreeze", "-nohold", "-vs", "waylandsink", "-as", "alsasink",
+            ])
             .spawn();
         match child {
-            Ok(mut child) => {
-                let _ = child.wait();
-            }
+            Ok(child) => *shared.airplay.lock().unwrap() = Some(child),
             Err(e) => {
                 eprintln!("AirPlay (uxplay) konnte nicht gestartet werden: {e}");
                 return;
             }
         }
-        // Abgestürzt oder beendet -> kurz warten und neu starten
-        thread::sleep(Duration::from_secs(3));
+        // Warten, bis uxplay endet (oder per Home-Taste beendet wird)
+        while player_running(&shared.airplay) {
+            thread::sleep(Duration::from_millis(500));
+        }
+        thread::sleep(Duration::from_secs(2));
     }
+}
+
+/// Schließt ein hängendes AirPlay-Bild. uxplay wird danach automatisch neu gestartet.
+fn restart_airplay(shared: &Shared) {
+    let mut guard = shared.airplay.lock().unwrap();
+    if let Some(child) = guard.as_mut() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    *guard = None;
+}
+
+/// Alles beenden und zurück zum Startbildschirm
+fn go_home(shared: &Shared, ui: &slint::Weak<AppWindow>) {
+    stop_player(shared);
+    restart_airplay(shared);
+    on_ui(ui, shared, |ui, _| ui.set_screen(0));
 }
 
 // ---------------------------------------------------------------------------
@@ -814,8 +840,7 @@ fn handle_voice(input: &str, shared: &Shared, ui: &slint::Weak<AppWindow>) -> St
         eject_disc(shared);
         "Disc wird ausgeworfen".to_string()
     } else if has("stopp") || has("stop") || has("beenden") || has("startseite") || has("home") || has("menü") || has("zurück") {
-        stop_player(shared);
-        on_ui(ui, shared, |ui, _| ui.set_screen(0));
+        go_home(shared, ui);
         "Zurück zum Startbildschirm".to_string()
     } else if first == "twitch" && !rest.is_empty() {
         play_twitch(shared, &rest);
@@ -859,11 +884,15 @@ fn handle_key(key: &str, shared: &Shared, ui: &slint::Weak<AppWindow>) {
         eject_disc(shared);
         return;
     }
+    // Home: egal was läuft, zurück zum Startbildschirm (schließt auch AirPlay)
+    if key == "home" {
+        go_home(shared, ui);
+        return;
+    }
     // YouTube TV ist offen (und kein Video von mpv) -> Tasten gehen an den Browser
     if player_running(&shared.browser) && !player_running(&shared.player) {
-        if key == "home" {
-            stop_browser(shared);
-        } else {
+        // Am besten über die virtuelle Tastatur, sonst über das DevTools-Protokoll
+        if !vkbd::press(key) {
             let key = key.to_string();
             thread::spawn(move || browser_key(&key));
         }
@@ -904,14 +933,84 @@ fn read_body(request: &mut tiny_http::Request) -> String {
 }
 
 fn run_remote_server(shared: Shared, ui: slint::Weak<AppWindow>) {
-    let server = match tiny_http::Server::http(("0.0.0.0", REMOTE_PORT)) {
-        Ok(server) => server,
-        Err(e) => {
-            eprintln!("Fernbedienung konnte nicht gestartet werden: {e}");
-            return;
-        }
+    match tiny_http::Server::http(("0.0.0.0", REMOTE_PORT)) {
+        Ok(server) => serve(server, shared, ui),
+        Err(e) => eprintln!("Fernbedienung konnte nicht gestartet werden: {e}"),
+    }
+}
+
+/// Verschlüsselte Variante (https), damit das iPhone das Mikrofon freigibt
+#[cfg(target_os = "linux")]
+fn run_https_server(shared: Shared, ui: slint::Weak<AppWindow>, ip: String) {
+    let Some((certificate, private_key)) = ensure_tls(&ip) else {
+        eprintln!("Zertifikat konnte nicht erstellt werden (ist openssl installiert?)");
+        return;
+    };
+    let config = tiny_http::SslConfig { certificate, private_key };
+    match tiny_http::Server::https(("0.0.0.0", REMOTE_HTTPS_PORT), config) {
+        Ok(server) => serve(server, shared, ui),
+        Err(e) => eprintln!("HTTPS-Fernbedienung konnte nicht gestartet werden: {e}"),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run_https_server(_shared: Shared, _ui: slint::Weak<AppWindow>, _ip: String) {}
+
+fn tls_dir() -> Option<PathBuf> {
+    let home = std::env::var("HOME").ok()?;
+    Some(PathBuf::from(home).join(".config/tvbox/tls"))
+}
+
+/// Erstellt einmalig eine eigene Zertifizierungsstelle ("TV-Box CA") und ein Zertifikat für die Box.
+/// Die CA wird einmal am iPhone installiert, danach vertraut es der Box.
+#[cfg(target_os = "linux")]
+fn ensure_tls(ip: &str) -> Option<(Vec<u8>, Vec<u8>)> {
+    let dir = tls_dir()?;
+    std::fs::create_dir_all(&dir).ok()?;
+    let run = |args: &[&str]| {
+        Command::new("openssl")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
     };
 
+    if !dir.join("ca.crt").exists() {
+        let ok = run(&[
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key", "-out", "ca.crt", "-days", "3650",
+            "-subj", "/CN=TV-Box CA",
+            "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+        ]);
+        if !ok {
+            return None;
+        }
+    }
+
+    // Server-Zertifikat neu machen, wenn es fehlt oder sich die IP geändert hat
+    let old_ip = std::fs::read_to_string(dir.join("ip.txt")).unwrap_or_default();
+    if !dir.join("server.crt").exists() || old_ip.trim() != ip {
+        let ext = format!(
+            "subjectAltName=IP:{ip},DNS:tvbox.local\nbasicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n"
+        );
+        std::fs::write(dir.join("ext.cnf"), ext).ok()?;
+        let ok = run(&[
+            "req", "-newkey", "rsa:2048", "-nodes", "-keyout", "server.key", "-out", "server.csr", "-subj", "/CN=tvbox.local",
+        ]) && run(&[
+            "x509", "-req", "-in", "server.csr", "-CA", "ca.crt", "-CAkey", "ca.key", "-CAcreateserial", "-out",
+            "server.crt", "-days", "800", "-sha256", "-extfile", "ext.cnf",
+        ]);
+        if !ok {
+            return None;
+        }
+        let _ = std::fs::write(dir.join("ip.txt"), ip);
+    }
+
+    Some((std::fs::read(dir.join("server.crt")).ok()?, std::fs::read(dir.join("server.key")).ok()?))
+}
+
+fn serve(server: tiny_http::Server, shared: Shared, ui: slint::Weak<AppWindow>) {
     for mut request in server.incoming_requests() {
         let url = request.url().to_string();
         let is_post = *request.method() == tiny_http::Method::Post;
@@ -920,6 +1019,12 @@ fn run_remote_server(shared: Shared, ui: slint::Weak<AppWindow>) {
             let header =
                 tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..]).unwrap();
             tiny_http::Response::from_string(REMOTE_HTML).with_header(header)
+        } else if url == "/ca.crt" {
+            // Zertifikat zum Installieren am iPhone
+            let data = tls_dir().and_then(|d| std::fs::read(d.join("ca.crt")).ok()).unwrap_or_default();
+            let header =
+                tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/x-x509-ca-cert"[..]).unwrap();
+            tiny_http::Response::from_data(data).with_header(header)
         } else if is_post && url.starts_with("/key/") {
             handle_key(&url["/key/".len()..], &shared, &ui);
             tiny_http::Response::from_string("ok")
@@ -970,9 +1075,15 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let shared = Shared::new();
 
+    // Virtuelle Tastatur, damit die Fernbedienung auch YouTube TV steuern kann
+    vkbd::init();
+
     // Adresse der Fernbedienung unten im Menü anzeigen
     if let Some(ip) = local_ip() {
         ui.set_remote_url(format!("http://{ip}:{REMOTE_PORT}").into());
+        let shared = shared.clone();
+        let weak = ui.as_weak();
+        thread::spawn(move || run_https_server(shared, weak, ip));
     }
 
     // App auf dem Startbildschirm geöffnet (Enter / OK)
@@ -1065,7 +1176,10 @@ fn main() -> Result<(), slint::PlatformError> {
     }
 
     // AirPlay-Empfänger im Hintergrund starten
-    thread::spawn(run_airplay);
+    {
+        let shared = shared.clone();
+        thread::spawn(move || run_airplay(shared));
+    }
 
     // Laufwerk im Hintergrund beobachten
     {
@@ -1082,4 +1196,131 @@ fn main() -> Result<(), slint::PlatformError> {
     }
 
     ui.run()
+}
+
+// ---------------------------------------------------------------------------
+// Virtuelle Tastatur (Linux uinput)
+// Die Fernbedienung "drückt" damit echte Tasten – funktioniert in jedem Programm,
+// z. B. in YouTube TV.
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+mod vkbd {
+    use std::fs::{File, OpenOptions};
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    use std::sync::OnceLock;
+
+    const UI_SET_EVBIT: libc::c_ulong = 0x4004_5564;
+    const UI_SET_KEYBIT: libc::c_ulong = 0x4004_5565;
+    const UI_DEV_CREATE: libc::c_ulong = 0x5501;
+    const EV_SYN: u16 = 0;
+    const EV_KEY: u16 = 1;
+
+    const KEY_ESC: u16 = 1;
+    const KEY_ENTER: u16 = 28;
+    const KEY_UP: u16 = 103;
+    const KEY_LEFT: u16 = 105;
+    const KEY_RIGHT: u16 = 106;
+    const KEY_DOWN: u16 = 108;
+    const KEY_PLAYPAUSE: u16 = 164;
+    const ALL_KEYS: [u16; 7] = [KEY_ESC, KEY_ENTER, KEY_UP, KEY_LEFT, KEY_RIGHT, KEY_DOWN, KEY_PLAYPAUSE];
+
+    struct VirtualKeyboard {
+        file: File,
+    }
+
+    static KEYBOARD: OnceLock<Option<VirtualKeyboard>> = OnceLock::new();
+
+    impl VirtualKeyboard {
+        fn new() -> std::io::Result<Self> {
+            let file = OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open("/dev/uinput")?;
+            let fd = file.as_raw_fd();
+            unsafe {
+                if libc::ioctl(fd, UI_SET_EVBIT, EV_KEY as libc::c_int) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                for key in ALL_KEYS {
+                    libc::ioctl(fd, UI_SET_KEYBIT, key as libc::c_int);
+                }
+            }
+
+            // struct uinput_user_dev: Name (80 Bytes), input_id (8), ff_effects_max (4), 4 x 64 Achsenwerte
+            let mut dev = vec![0u8; 80 + 8 + 4 + 4 * 64 * 4];
+            let name = b"TV-Box Fernbedienung";
+            dev[..name.len()].copy_from_slice(name);
+            dev[80..82].copy_from_slice(&0x06u16.to_ne_bytes()); // BUS_VIRTUAL
+            dev[82..84].copy_from_slice(&0x1234u16.to_ne_bytes());
+            dev[84..86].copy_from_slice(&0x5678u16.to_ne_bytes());
+            dev[86..88].copy_from_slice(&1u16.to_ne_bytes());
+            (&file).write_all(&dev)?;
+
+            unsafe {
+                if libc::ioctl(fd, UI_DEV_CREATE) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(VirtualKeyboard { file })
+        }
+
+        fn emit(&self, kind: u16, code: u16, value: i32) {
+            // struct input_event: Zeit (16 Bytes, darf 0 sein), Typ, Code, Wert
+            let mut ev = [0u8; 24];
+            ev[16..18].copy_from_slice(&kind.to_ne_bytes());
+            ev[18..20].copy_from_slice(&code.to_ne_bytes());
+            ev[20..24].copy_from_slice(&value.to_ne_bytes());
+            let _ = (&self.file).write_all(&ev);
+        }
+
+        fn tap(&self, code: u16) {
+            self.emit(EV_KEY, code, 1);
+            self.emit(EV_SYN, 0, 0);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            self.emit(EV_KEY, code, 0);
+            self.emit(EV_SYN, 0, 0);
+        }
+    }
+
+    pub fn init() {
+        KEYBOARD.get_or_init(|| match VirtualKeyboard::new() {
+            Ok(keyboard) => Some(keyboard),
+            Err(e) => {
+                eprintln!("Virtuelle Tastatur nicht verfügbar ({e}) – ist /dev/uinput freigegeben?");
+                None
+            }
+        });
+    }
+
+    /// Drückt die passende Taste. Gibt false zurück, wenn es keine virtuelle Tastatur gibt.
+    pub fn press(key: &str) -> bool {
+        let code = match key {
+            "left" => KEY_LEFT,
+            "right" => KEY_RIGHT,
+            "up" => KEY_UP,
+            "down" => KEY_DOWN,
+            "ok" => KEY_ENTER,
+            "back" => KEY_ESC,
+            "playpause" => KEY_PLAYPAUSE,
+            _ => return false,
+        };
+        match KEYBOARD.get().and_then(|k| k.as_ref()) {
+            Some(keyboard) => {
+                keyboard.tap(code);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod vkbd {
+    pub fn init() {}
+    pub fn press(_key: &str) -> bool {
+        false
+    }
 }
