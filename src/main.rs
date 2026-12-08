@@ -2,7 +2,7 @@ use std::io::Read;
 use std::net::UdpSocket;
 use std::path::PathBuf;
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -40,6 +40,10 @@ const CDP_PORT: u16 = 9222;
 const H264_ONLY_JS: &str = "(function(){const bad=/vp0?9|av01/i;if(window.MediaSource){const o=MediaSource.isTypeSupported.bind(MediaSource);MediaSource.isTypeSupported=function(t){return !bad.test(t)&&o(t);};}const c=HTMLMediaElement.prototype.canPlayType;HTMLMediaElement.prototype.canPlayType=function(t){return bad.test(t)?'':c.call(this,t);};})();";
 /// Position der YouTube-TV-Kachel
 const YT_TV_APP: i32 = 7;
+/// Position der Einstellungen-Kachel
+const SETTINGS_APP: i32 = 8;
+/// Der Startton: ein kurzer Akkord (C-E-G-C), mit ffmpeg-Formeln erzeugt – ganz ohne Sounddatei
+const START_SOUND: &str = "av://lavfi:aevalsrc=0.22*sin(2*PI*523.25*t)*exp(-3*t)+0.2*(1+sgn(t-0.12))/2*sin(2*PI*659.25*t)*exp(-3*(t-0.12))+0.2*(1+sgn(t-0.24))/2*sin(2*PI*783.99*t)*exp(-3*(t-0.24))+0.18*(1+sgn(t-0.36))/2*sin(2*PI*1046.5*t)*exp(-2.5*(t-0.36)):d=2.4";
 /// Wörter, die bei Sprachbefehlen ignoriert werden
 const FILLER: &[&str] = &["bitte", "mal", "doch", "auf", "youtube", "von", "ein", "eine", "einen", "das", "die", "den", "der"];
 
@@ -101,6 +105,8 @@ struct Shared {
     disc: Arc<Mutex<Disc>>,
     browser: Player,
     airplay: Player,
+    updating: Arc<AtomicBool>,
+    shutting_down: Arc<AtomicBool>,
 }
 
 impl Shared {
@@ -114,6 +120,8 @@ impl Shared {
             disc: Arc::new(Mutex::new(Disc::None)),
             browser: Arc::new(Mutex::new(None)),
             airplay: Arc::new(Mutex::new(None)),
+            updating: Arc::new(AtomicBool::new(false)),
+            shutting_down: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -143,6 +151,7 @@ fn apps() -> Vec<AppInfo> {
         app("Radio", "◉", "Tausende Radiosender aus aller Welt", 0xff9f0a, 0xa84300, false),
         app("AirPlay", "▲", "iPhone: Kontrollzentrum → Bildschirmsynchronisierung → TV-Box", 0x8e8e93, 0x2c2c2e, true),
         app("YouTube TV", "▶", "Die echte YouTube-Oberfläche mit deinem Konto und deinen Abos", 0xffffff, 0x8a0a12, true),
+        app("Einstellungen", "⚙", "IP-Adresse, Updates, Startton, Neustart und Ausschalten", 0x8e8e93, 0x3a3a3c, true),
     ]
 }
 
@@ -689,6 +698,9 @@ fn run_airplay(shared: Shared) {
             thread::sleep(Duration::from_millis(500));
         }
         thread::sleep(Duration::from_secs(2));
+        if shared.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
     }
 }
 
@@ -852,6 +864,10 @@ fn handle_voice(input: &str, shared: &Shared, ui: &slint::Weak<AppWindow>) -> St
             load_twitch(ui, shared);
         });
         "Twitch wird geöffnet".to_string()
+    } else if full == "einstellungen" || full == "öffne einstellungen" {
+        stop_player(shared);
+        on_ui(ui, shared, |ui, shared| open_settings(ui, shared));
+        "Einstellungen werden geöffnet".to_string()
     } else if full == "youtube tv" || full == "öffne youtube tv" {
         start_browser(shared, YT_TV_URL);
         "YouTube TV wird geöffnet".to_string()
@@ -1052,6 +1068,206 @@ fn serve(server: tiny_http::Server, shared: Shared, ui: slint::Weak<AppWindow>) 
 }
 
 // ---------------------------------------------------------------------------
+// Einstellungen
+// ---------------------------------------------------------------------------
+
+fn config_dir() -> Option<PathBuf> {
+    let home = std::env::var("HOME").ok()?;
+    Some(PathBuf::from(home).join(".config/tvbox"))
+}
+
+fn repo_dir() -> Option<PathBuf> {
+    let home = std::env::var("HOME").ok()?;
+    Some(PathBuf::from(home).join("tvbox"))
+}
+
+/// Ist der Startton eingeschaltet? (Standard: ja)
+fn startsound_enabled() -> bool {
+    config_dir()
+        .and_then(|d| std::fs::read_to_string(d.join("startton.txt")).ok())
+        .map(|t| t.trim() != "aus")
+        .unwrap_or(true)
+}
+
+fn set_startsound(on: bool) {
+    if let Some(dir) = config_dir() {
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("startton.txt"), if on { "an" } else { "aus" });
+    }
+}
+
+fn play_start_sound() {
+    let _ = Command::new("mpv")
+        .args(["--no-video", "--really-quiet", "--no-config", START_SOUND])
+        .spawn();
+}
+
+/// Aktuelle Version (letzter Git-Stand)
+fn app_version() -> String {
+    let Some(repo) = repo_dir() else {
+        return "unbekannt".to_string();
+    };
+    Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["log", "-1", "--format=%h vom %cd", "--date=format:%d.%m.%Y %H:%M"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_else(|| "unbekannt".to_string())
+}
+
+fn row(label: &str, value: &str) -> SettingRow {
+    SettingRow { label: label.into(), value: value.into() }
+}
+
+fn settings_rows() -> Vec<SettingRow> {
+    let ip = local_ip();
+    let ip_text = ip.clone().unwrap_or_else(|| "keine Verbindung".to_string());
+    let remote = ip.map(|ip| format!("http://{ip}:{REMOTE_PORT}")).unwrap_or_default();
+    vec![
+        row("IP-Adresse", &ip_text),
+        row("Fernbedienung", &remote),
+        row("Fernbedienung mit Sprachtaste", &format!("https://tvbox.local:{REMOTE_HTTPS_PORT}")),
+        row("Version", &app_version()),
+        row("Startton", if startsound_enabled() { "An" } else { "Aus" }),
+        row("Update installieren", "OK drücken"),
+        row("Menü neu starten", ""),
+        row("Box neu starten", ""),
+        row("Ausschalten", ""),
+    ]
+}
+
+fn refresh_settings(ui: &AppWindow) {
+    ui.set_settings_items(ModelRc::new(VecModel::from(settings_rows())));
+    if let Some(ip) = local_ip() {
+        ui.set_remote_url(format!("http://{ip}:{REMOTE_PORT}").into());
+    }
+}
+
+fn open_settings(ui: &AppWindow, shared: &Shared) {
+    ui.set_screen(3);
+    ui.set_settings_selected(0);
+    if !shared.updating.load(Ordering::SeqCst) {
+        ui.set_settings_status(SharedString::new());
+    }
+    refresh_settings(ui);
+}
+
+fn set_settings_status(ui: &slint::Weak<AppWindow>, text: &str) {
+    let text = text.to_string();
+    let ui = ui.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(ui) = ui.upgrade() {
+            ui.set_settings_status(text.into());
+        }
+    });
+}
+
+/// Beendet das Menü sauber. Der Autostart startet es danach automatisch neu.
+fn quit_app(shared: &Shared) {
+    shared.shutting_down.store(true, Ordering::SeqCst);
+    stop_player(shared);
+    restart_airplay(shared);
+    let _ = slint::invoke_from_event_loop(|| {
+        let _ = slint::quit_event_loop();
+    });
+}
+
+/// Holt die neue Version von GitHub, baut sie und startet das Menü neu
+fn run_update(shared: Shared, ui: slint::Weak<AppWindow>) {
+    if shared.updating.swap(true, Ordering::SeqCst) {
+        return; // läuft schon
+    }
+    thread::spawn(move || {
+        let finish = |text: &str| {
+            set_settings_status(&ui, text);
+            shared.updating.store(false, Ordering::SeqCst);
+        };
+        let Some(repo) = repo_dir() else {
+            finish("Projektordner nicht gefunden");
+            return;
+        };
+        let head = || {
+            Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default()
+        };
+
+        set_settings_status(&ui, "Suche nach Updates …");
+        let before = head();
+        let pulled = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["pull", "--ff-only"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !pulled {
+            finish("Update fehlgeschlagen – ist die Box online?");
+            return;
+        }
+        if head() == before {
+            finish("Du hast schon die neueste Version");
+            return;
+        }
+
+        set_settings_status(&ui, "Neue Version wird gebaut … das kann ein paar Minuten dauern");
+        let cargo = std::env::var("HOME")
+            .map(|h| format!("{h}/.cargo/bin/cargo"))
+            .unwrap_or_else(|_| "cargo".to_string());
+        let built = Command::new(cargo)
+            .args(["build", "--release", "-j", "2"])
+            .current_dir(&repo)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !built {
+            finish("Bauen fehlgeschlagen – Details per SSH mit ~/update.sh");
+            return;
+        }
+
+        set_settings_status(&ui, "Update fertig – das Menü startet neu …");
+        thread::sleep(Duration::from_secs(2));
+        quit_app(&shared);
+    });
+}
+
+/// Eine Zeile in den Einstellungen wurde mit OK gewählt
+fn settings_activate(index: i32, ui: &AppWindow, shared: &Shared) {
+    match index {
+        4 => {
+            let on = !startsound_enabled();
+            set_startsound(on);
+            if on {
+                play_start_sound();
+            }
+            refresh_settings(ui);
+        }
+        5 => run_update(shared.clone(), ui.as_weak()),
+        6 => {
+            ui.set_settings_status("Menü startet neu …".into());
+            quit_app(shared);
+        }
+        7 | 8 => {
+            let action = if index == 7 { "reboot" } else { "poweroff" };
+            ui.set_settings_status(if index == 7 { "Box startet neu …".into() } else { "Box wird ausgeschaltet …".into() });
+            stop_player(shared);
+            let ok = Command::new("systemctl").arg(action).status().map(|s| s.success()).unwrap_or(false);
+            if !ok {
+                ui.set_settings_status(format!("Nicht erlaubt – per SSH: sudo systemctl {action}").into());
+            }
+        }
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Start
 // ---------------------------------------------------------------------------
 
@@ -1114,6 +1330,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     show_toast(&ui, "YouTube TV wird gestartet …");
                     start_browser(&shared, YT_TV_URL);
                 }
+                SETTINGS_APP => open_settings(&ui, &shared),
                 _ => show_toast(&ui, "Diese App kommt bald!"),
             }
         });
@@ -1173,6 +1390,36 @@ fn main() -> Result<(), slint::PlatformError> {
         };
         update();
         clock_timer.start(TimerMode::Repeated, Duration::from_secs(1), update);
+    }
+
+    // Einstellungen: Zeile gewählt
+    {
+        let shared = shared.clone();
+        let weak = ui.as_weak();
+        ui.on_setting_activate(move |index| {
+            if let Some(ui) = weak.upgrade() {
+                settings_activate(index, &ui, &shared);
+            }
+        });
+    }
+
+    // Bootanimation: Logo erscheint, Startton, dann geht's ins Menü
+    {
+        let weak = ui.as_weak();
+        Timer::single_shot(Duration::from_millis(150), move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_intro(true);
+            }
+            if startsound_enabled() {
+                play_start_sound();
+            }
+        });
+        let weak = ui.as_weak();
+        Timer::single_shot(Duration::from_millis(2900), move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_booting(false);
+            }
+        });
     }
 
     // AirPlay-Empfänger im Hintergrund starten

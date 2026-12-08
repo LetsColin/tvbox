@@ -26,14 +26,14 @@ component AppTile inherits Rectangle {
     in property <AppInfo> app;
     in property <bool> selected;
 
-    width: 140px;
-    height: 132px;
+    width: 124px;
+    height: 122px;
 
     Rectangle {
-        width: root.selected ? 140px : 116px;
-        height: root.selected ? 88px : 72px;
+        width: root.selected ? 124px : 102px;
+        height: root.selected ? 78px : 64px;
         x: (root.width - self.width) / 2;
-        y: (88px - self.height) / 2;
+        y: (78px - self.height) / 2;
         border-radius: 16px;
         background: @linear-gradient(135deg, root.app.color-a 0%, root.app.color-b 100%);
         drop-shadow-blur: root.selected ? 26px : 0px;
@@ -48,7 +48,7 @@ component AppTile inherits Rectangle {
             width: parent.width;
             height: parent.height;
             text: root.app.icon;
-            font-size: root.selected ? 40px : 34px;
+            font-size: root.selected ? 36px : 30px;
             color: white;
             horizontal-alignment: center;
             vertical-alignment: center;
@@ -61,10 +61,10 @@ component AppTile inherits Rectangle {
 
     Text {
         x: 0px;
-        y: 100px;
+        y: 90px;
         width: root.width;
         text: root.app.ready ? root.app.name : root.app.name + " · bald";
-        font-size: 16px;
+        font-size: 15px;
         color: root.selected ? #ffffff : #ffffff80;
         horizontal-alignment: center;
     }
@@ -258,6 +258,109 @@ component VideoPage inherits Rectangle {
 }
 
 // ---------------------------------------------------------------------------
+// Einstellungen
+// ---------------------------------------------------------------------------
+
+export struct SettingRow {
+    label: string,
+    value: string,
+}
+
+component SettingsPage inherits Rectangle {
+    in property <[SettingRow]> rows;
+    in property <int> selected;
+    in property <string> status;
+
+    background: @linear-gradient(180deg, #2c2c2e 0%, #07070b 55%);
+
+    HorizontalLayout {
+        width: parent.width;
+        height: parent.height;
+        padding: 60px;
+        spacing: 60px;
+
+        // Links: großes Symbol wie beim Apple TV
+        VerticalLayout {
+            width: 340px;
+            alignment: center;
+            spacing: 22px;
+            HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 200px;
+                    height: 200px;
+                    border-radius: 46px;
+                    background: @linear-gradient(135deg, #8e8e93 0%, #3a3a3c 100%);
+                    drop-shadow-blur: 30px;
+                    drop-shadow-color: #00000080;
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: "⚙";
+                        font-size: 120px;
+                        color: white;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+            Text {
+                text: "Einstellungen";
+                font-size: 40px;
+                font-weight: 800;
+                color: white;
+                horizontal-alignment: center;
+            }
+            Text {
+                text: root.status;
+                font-size: 18px;
+                color: #ffffffb0;
+                wrap: word-wrap;
+                horizontal-alignment: center;
+            }
+        }
+
+        // Rechts: Liste
+        list := Rectangle {
+            horizontal-stretch: 1;
+            clip: true;
+            property <int> top-row: Math.max(0, root.selected - 6);
+
+            for row[i] in root.rows : Rectangle {
+                x: 0px;
+                y: 10px + (i - list.top-row) * 70px;
+                width: parent.width;
+                height: 60px;
+                border-radius: 14px;
+                background: i == root.selected ? #ffffff : #ffffff14;
+                animate background { duration: 120ms; }
+                animate y { duration: 150ms; }
+
+                Text {
+                    x: 24px;
+                    width: self.preferred-width;
+                    height: parent.height;
+                    vertical-alignment: center;
+                    text: row.label;
+                    font-size: 22px;
+                    font-weight: 600;
+                    color: i == root.selected ? #000000 : #ffffff;
+                }
+                Text {
+                    x: parent.width - self.width - 24px;
+                    width: self.preferred-width;
+                    height: parent.height;
+                    vertical-alignment: center;
+                    text: row.value;
+                    font-size: 19px;
+                    color: i == root.selected ? #3a3a3c : #ffffff90;
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Hauptfenster
 // ---------------------------------------------------------------------------
 
@@ -290,6 +393,16 @@ export component AppWindow inherits Window {
     in property <[MediaItem]> tw-items;
     in-out property <int> tw-selected: 0;
     in property <string> tw-status: "";
+
+    // Einstellungen (Bildschirm 3)
+    in property <[SettingRow]> settings-items;
+    in-out property <int> settings-selected: 0;
+    in property <string> settings-status: "";
+    callback setting-activate(int);
+
+    // Bootanimation
+    in-out property <bool> booting: true;
+    in-out property <bool> intro: false;
 
     callback launch(int);
     callback yt-load(int);
@@ -365,12 +478,29 @@ export component AppWindow inherits Window {
         }
     }
 
+    function settings-nav(dir: string) {
+        if (dir == "back" || dir == "home") {
+            root.screen = 0;
+        } else if (dir == "up") {
+            root.settings-selected = Math.max(root.settings-selected - 1, 0);
+        } else if (dir == "down") {
+            root.settings-selected = Math.min(root.settings-selected + 1, root.settings-items.length - 1);
+        } else if (dir == "ok") {
+            root.setting-activate(root.settings-selected);
+        }
+    }
+
     // Wird von der Tastatur UND von der Handy-Fernbedienung aufgerufen
     public function nav(dir: string) {
+        if (root.booting) {
+            return;
+        }
         if (root.screen == 1) {
             root.yt-nav(dir);
         } else if (root.screen == 2) {
             root.tw-nav(dir);
+        } else if (root.screen == 3) {
+            root.settings-nav(dir);
         } else {
             root.home-nav(dir);
         }
@@ -482,6 +612,107 @@ export component AppWindow inherits Window {
         items: root.tw-items;
         selected: root.tw-selected;
         status: root.tw-status;
+    }
+
+    // ----- Einstellungen -----
+    if root.screen == 3 : SettingsPage {
+        width: parent.width;
+        height: parent.height;
+        rows: root.settings-items;
+        selected: root.settings-selected;
+        status: root.settings-status;
+    }
+
+    // ----- Bootanimation -----
+    boot := Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: #000000;
+        opacity: root.booting ? 1 : 0;
+        visible: self.opacity > 0;
+        animate opacity {
+            duration: 700ms;
+            easing: ease-in-out;
+        }
+
+        // Leuchten hinter dem Logo
+        Rectangle {
+            width: root.intro ? 520px : 100px;
+            height: self.width;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2 - 50px;
+            border-radius: self.width / 2;
+            background: @radial-gradient(circle, #3a6df066 0%, #00000000 70%);
+            animate width {
+                duration: 1600ms;
+                easing: ease-out;
+            }
+        }
+
+        // App-Symbol, springt mit leichtem Überschwingen auf
+        logo := Rectangle {
+            width: root.intro ? 150px : 40px;
+            height: self.width;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2 - 50px;
+            border-radius: self.width * 0.24;
+            background: @linear-gradient(135deg, #5e5ce6 0%, #0a84ff 50%, #30d158 100%);
+            opacity: root.intro ? 1 : 0;
+            drop-shadow-blur: 40px;
+            drop-shadow-color: #0a84ff80;
+            animate width {
+                duration: 900ms;
+                easing: cubic-bezier(0.2, 1.5, 0.4, 1);
+            }
+            animate opacity { duration: 500ms; }
+
+            Text {
+                width: parent.width;
+                height: parent.height;
+                text: "▶";
+                font-size: parent.width * 0.42;
+                color: white;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        Text {
+            width: parent.width;
+            y: (parent.height / 2) + 60px;
+            text: "TV-Box";
+            font-size: 46px;
+            font-weight: 800;
+            color: white;
+            horizontal-alignment: center;
+            opacity: root.intro ? 1 : 0;
+            animate opacity {
+                duration: 800ms;
+                delay: 400ms;
+            }
+        }
+
+        // Ladebalken
+        Rectangle {
+            x: (parent.width - 220px) / 2;
+            y: (parent.height / 2) + 140px;
+            width: 220px;
+            height: 4px;
+            border-radius: 2px;
+            background: #ffffff20;
+            Rectangle {
+                x: 0px;
+                width: root.intro ? parent.width : 0px;
+                height: parent.height;
+                border-radius: 2px;
+                background: white;
+                animate width {
+                    duration: 2200ms;
+                    delay: 300ms;
+                    easing: ease-in-out;
+                }
+            }
+        }
     }
 
     // Kurze Meldung unten in der Mitte
