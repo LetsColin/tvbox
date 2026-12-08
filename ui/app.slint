@@ -28,21 +28,47 @@ component HomeTile inherits Rectangle {
     in property <bool> focused;
     in property <length> tile-w;
     in property <length> tile-h;
+    // Parallax: Fingerposition auf dem Touchpad der Fernbedienung (-1..1)
+    in property <float> tilt-x;
+    in property <float> tilt-y;
+    property <float> tx: root.focused ? root.tilt-x : 0;
+    property <float> ty: root.focused ? root.tilt-y : 0;
 
     width: root.tile-w;
     height: root.tile-h + 40px;
 
-    // Die ausgewählte Kachel wird leicht größer (federnd)
+    // Die ausgewählte Kachel wird leicht größer (federnd) und folgt dem Finger
     Rectangle {
         width: root.focused ? root.tile-w * 1.08 : root.tile-w;
         height: root.focused ? root.tile-h * 1.08 : root.tile-h;
-        x: (root.tile-w - self.width) / 2;
-        y: (root.tile-h - self.height) / 2;
+        x: (root.tile-w - self.width) / 2 + root.tx * 7px;
+        y: (root.tile-h - self.height) / 2 + root.ty * 5px;
         border-radius: 18px;
+        clip: true;
         background: @linear-gradient(135deg, root.app.color-a 0%, root.app.color-b 100%);
+        drop-shadow-blur: root.focused ? 26px : 0px;
+        drop-shadow-offset-x: -root.tx * 8px;
+        drop-shadow-offset-y: root.focused ? 12px - root.ty * 6px : 0px;
+        drop-shadow-color: #000000a0;
         animate width, height {
             duration: 260ms;
             easing: cubic-bezier(0.2, 1.4, 0.4, 1);
+        }
+        animate x, y, drop-shadow-offset-x, drop-shadow-offset-y {
+            duration: 120ms;
+            easing: ease-out;
+        }
+
+        // Lichtreflex, der beim Bewegen über die Kachel gleitet
+        Rectangle {
+            x: -parent.width * 0.5 + root.tx * parent.width * 0.45;
+            y: 0px;
+            width: parent.width * 2;
+            height: parent.height;
+            background: @linear-gradient(110deg, #ffffff00 38%, #ffffff40 50%, #ffffff00 62%);
+            opacity: root.focused ? 0.9 : 0;
+            animate x { duration: 120ms; easing: ease-out; }
+            animate opacity { duration: 200ms; }
         }
 
         Text {
@@ -464,6 +490,10 @@ export component AppWindow inherits Window {
     in-out property <int> home-area: 1;
     in-out property <int> pill-sel: 0;
     callback pill(int);
+    // Parallax und Töne
+    in property <float> tilt-x: 0;
+    in property <float> tilt-y: 0;
+    callback sound(string);
 
     // Maße des Startbildschirms
     property <int> columns: 5;
@@ -473,7 +503,7 @@ export component AppWindow inherits Window {
     property <length> row-h: 165px;
     property <length> grid-w: root.columns * root.tile-w + (root.columns - 1) * root.tile-gap;
     property <length> start-x: (root.width - root.grid-w) / 2;
-    property <length> dock-y: root.height - 210px;
+    property <length> dock-y: root.height - 250px;
     property <int> sel-row: Math.floor(root.selected / root.columns);
     // Wie weit der Startbildschirm nach oben geschoben ist (beim Raster unter dem Dock)
     property <length> home-scroll: (root.home-area == 0 || root.sel-row == 0) ? 0px : -(350px + (root.sel-row - 1) * root.row-h);
@@ -659,6 +689,12 @@ export component AppWindow inherits Window {
             root.player-key(dir);
             return;
         }
+        // Leise Klick-Töne wie beim Apple TV
+        if (dir == "ok") {
+            root.sound("select");
+        } else if (dir == "left" || dir == "right" || dir == "up" || dir == "down") {
+            root.sound("move");
+        }
         if (root.screen == 1) {
             root.yt-nav(dir);
         } else if (root.screen == 2) {
@@ -740,12 +776,14 @@ export component AppWindow inherits Window {
 
             // Farbiges Leuchten + großer Name der ausgewählten Dock-App
             Rectangle {
-                x: root.start-x - 80px;
-                y: root.dock-y - 200px;
-                width: 640px;
-                height: 260px;
+                x: root.start-x - 120px;
+                y: root.dock-y - 300px;
+                width: 420px;
+                height: 420px;
+                border-radius: self.width / 2;
+                clip: true;
                 opacity: root.home-area == 1 && root.sel-row == 0 ? 1 : 0;
-                background: @radial-gradient(circle, root.current.color-a.transparentize(0.6) 0%, #00000000 70%);
+                background: @radial-gradient(circle, root.current.color-a.transparentize(0.7) 0%, root.current.color-a.transparentize(0.88) 30%, #00000000 55%);
                 animate opacity { duration: 300ms; }
             }
             Text {
@@ -798,19 +836,9 @@ export component AppWindow inherits Window {
                 tile-w: root.tile-w;
                 tile-h: root.tile-h;
                 focused: root.home-area == 1 && i == root.selected;
+                tilt-x: root.tilt-x;
+                tilt-y: root.tilt-y;
             }
-        }
-
-        // Hinweis ganz unten
-        Text {
-            x: 0px;
-            y: parent.height - 30px;
-            width: parent.width;
-            text: root.remote-url == "" ? "" : "Fernbedienung am Handy:  " + root.remote-url;
-            font-size: 15px;
-            color: #ffffff40;
-            horizontal-alignment: center;
-            opacity: root.home-scroll == 0px ? 1 : 0;
         }
     }
 
@@ -1062,6 +1090,13 @@ export component AppWindow inherits Window {
             horizontal-alignment: center;
             vertical-alignment: center;
         }
+    }
+
+    // Mauszeiger ausblenden – eine TV-Box braucht keinen
+    TouchArea {
+        width: parent.width;
+        height: parent.height;
+        mouse-cursor: none;
     }
 
     // Tastatur-Steuerung

@@ -50,11 +50,36 @@
   .setup a { color: #0a84ff; }
   .setup ol { padding-left: 20px; margin: 8px 0; }
   .fallback { display: none; }
+
+  /* Läuft gerade */
+  .now { display: none; width: 100%; max-width: 380px; background: #1c1c1e; border-radius: 22px; padding: 14px;
+    gap: 14px; flex-direction: column; }
+  .now.show { display: flex; }
+  .now .top { display: flex; gap: 12px; align-items: center; }
+  .now img { width: 112px; height: 63px; border-radius: 10px; object-fit: cover; background: #2c2c2e; flex: 0 0 auto; }
+  .now img.hide { display: none; }
+  .now .label { font-size: 12px; color: #0a84ff; font-weight: 600; text-transform: uppercase; letter-spacing: .5px; }
+  .now .title { font-size: 15px; font-weight: 600; line-height: 1.3; display: -webkit-box; -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical; overflow: hidden; }
+  .now input[type=range] { width: 100%; accent-color: #fff; touch-action: none; }
+  .now .times { display: flex; justify-content: space-between; font-size: 12px; color: #8e8e93; margin-top: -8px; }
   .fallback.show { display: flex; }
 </style>
 </head>
 <body>
   <h1>TV-BOX</h1>
+
+  <div class="now" id="now">
+    <div class="top">
+      <img id="nowThumb" alt="">
+      <div>
+        <div class="label" id="nowLabel">Läuft gerade</div>
+        <div class="title" id="nowTitle"></div>
+      </div>
+    </div>
+    <input type="range" id="nowBar" min="0" max="1000" value="0">
+    <div class="times"><span id="nowPos">0:00</span><span id="nowRest"></span></div>
+  </div>
 
   <div class="pad" id="pad">
     <div class="hint">Wischen zum Navigieren<br>Tippen = OK</div>
@@ -139,17 +164,38 @@
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 
   if (window.isSecureContext && SR) {
-    let rec = null;
-    let heard = '';
+    let rec = null;        // laufende Spracherkennung
+    let heard = '';        // was bisher verstanden wurde
+    let finished = true;   // wurde die letzte Aufnahme schon abgeschlossen?
+    let safety = null;     // Notfall-Timer, falls iOS "fertig" nie meldet
+
+    // Schließt eine Aufnahme ab – egal ob über onend oder den Notfall-Timer, aber nur einmal
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(safety);
+      mic.classList.remove('on');
+      const old = rec;
+      rec = null;
+      if (old) {
+        old.onresult = old.onerror = old.onend = null;
+        try { old.abort(); } catch (e) {}
+      }
+      const t = heard.trim();
+      if (t) sendVoice(t); else setStatus('Nichts gehört – halten, sprechen, dann loslassen');
+    };
 
     const start = e => {
       e.preventDefault();
-      if (rec) return;
+      // Hängt noch eine alte Aufnahme? Dann erst sauber beenden.
+      if (rec) finish();
       heard = '';
+      finished = false;
       rec = new SR();
       rec.lang = 'de-DE';
       rec.interimResults = true;
-      rec.continuous = true;
+      // Auf dem iPhone ist der "Dauer-Modus" fehleranfällig – eine Aufnahme pro Tastendruck reicht
+      rec.continuous = false;
       rec.onresult = ev => {
         let t = '';
         for (const r of ev.results) t += r[0].transcript;
@@ -158,31 +204,32 @@
       };
       rec.onerror = ev => {
         if (ev.error !== 'aborted' && ev.error !== 'no-speech') setStatus('Spracherkennung: ' + ev.error);
+        finish();
       };
-      rec.onend = () => {
-        mic.classList.remove('on');
-        rec = null;
-        const t = heard.trim();
-        if (t) sendVoice(t); else setStatus('Nichts gehört');
-      };
+      rec.onend = finish;
       try {
         rec.start();
         mic.classList.add('on');
         setStatus('🎤 Ich höre zu …', true);
         if (navigator.vibrate) navigator.vibrate(20);
       } catch (err) {
-        rec = null;
+        finish();
         setStatus('Mikrofon nicht verfügbar');
       }
     };
+
     const stop = e => {
       e.preventDefault();
-      if (rec) rec.stop();
+      if (!rec || finished) return;
+      try { rec.stop(); } catch (err) {}
+      // Falls iOS sich nicht meldet: nach 1,5 Sekunden selbst abschließen
+      clearTimeout(safety);
+      safety = setTimeout(finish, 1500);
     };
+
     mic.addEventListener('pointerdown', start);
     mic.addEventListener('pointerup', stop);
     mic.addEventListener('pointercancel', stop);
-    mic.addEventListener('pointerleave', stop);
     mic.addEventListener('contextmenu', e => e.preventDefault());
   } else {
     // Unverschlüsselt: Anleitung + Textfeld anzeigen
@@ -224,6 +271,45 @@
       .catch(() => setStatus('Keine Verbindung zur TV-Box'));
   });
 
+  // ----- Läuft gerade: jede Sekunde den Stand abfragen -----
+  const nowEl = document.getElementById('now');
+  const nowBar = document.getElementById('nowBar');
+  let dragging = false;
+
+  function fmt(sec) {
+    sec = Math.max(0, Math.floor(sec || 0));
+    const h = Math.floor(sec / 3600), m = Math.floor(sec / 60) % 60, s = sec % 60;
+    return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(s).padStart(2, '0');
+  }
+
+  function poll() {
+    if (document.hidden) return;
+    fetch('/status').then(r => r.json()).then(st => {
+      nowEl.classList.toggle('show', !!st.active);
+      if (!st.active) return;
+      document.getElementById('nowTitle').textContent = st.title || 'Video';
+      document.getElementById('nowLabel').textContent = st.paused ? 'Pausiert' : 'Läuft gerade';
+      const img = document.getElementById('nowThumb');
+      if (st.thumb) { if (img.src !== st.thumb) img.src = st.thumb; img.classList.remove('hide'); }
+      else img.classList.add('hide');
+      const live = !(st.duration > 0);
+      nowBar.disabled = live;
+      document.getElementById('nowPos').textContent = fmt(st.pos);
+      document.getElementById('nowRest').textContent = live ? 'LIVE' : '-' + fmt(st.duration - st.pos);
+      if (!dragging && !live) nowBar.value = Math.round(st.pos / st.duration * 1000);
+    }).catch(() => {});
+  }
+  setInterval(poll, 1000);
+  poll();
+
+  // Mit dem Finger spulen
+  nowBar.addEventListener('pointerdown', () => { dragging = true; });
+  nowBar.addEventListener('input', () => { dragging = true; });
+  nowBar.addEventListener('change', () => {
+    fetch('/seek', { method: 'POST', body: String(nowBar.value / 10) });
+    setTimeout(() => { dragging = false; }, 1500);
+  });
+
   // ----- Touchpad: wischen = Richtung, tippen = OK -----
   const pad = document.getElementById('pad');
   const dot = document.getElementById('dot');
@@ -240,11 +326,26 @@
     sx = e.clientX; sy = e.clientY;
     showDot(e.clientX, e.clientY);
   });
+  let lastTilt = 0;
+  function sendTilt(x, y) {
+    fetch('/tilt', { method: 'POST', body: x.toFixed(2) + ',' + y.toFixed(2) }).catch(() => {});
+  }
   pad.addEventListener('pointermove', e => {
-    if (e.buttons || e.pointerType === 'touch') showDot(e.clientX, e.clientY);
+    if (!(e.buttons || e.pointerType === 'touch')) return;
+    showDot(e.clientX, e.clientY);
+    // Parallax: die ausgewählte Kachel folgt leicht dem Finger (höchstens ~12x pro Sekunde senden)
+    const now = Date.now();
+    if (now - lastTilt > 80) {
+      lastTilt = now;
+      const r = pad.getBoundingClientRect();
+      const x = Math.max(-1, Math.min(1, (e.clientX - sx) / (r.width / 3)));
+      const y = Math.max(-1, Math.min(1, (e.clientY - sy) / (r.height / 3)));
+      sendTilt(x, y);
+    }
   });
   pad.addEventListener('pointerup', e => {
     dot.style.opacity = 0;
+    sendTilt(0, 0);
     const dx = e.clientX - sx, dy = e.clientY - sy;
     if (Math.hypot(dx, dy) < 25) { send('ok'); return; }
     if (Math.abs(dx) > Math.abs(dy)) send(dx > 0 ? 'right' : 'left');

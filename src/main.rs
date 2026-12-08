@@ -12,6 +12,10 @@ use slint::{Color, Image, Model, ModelRc, SharedString, Timer, TimerMode, VecMod
 
 slint::include_modules!();
 
+mod display;
+mod sounds;
+mod tv;
+
 /// Hier steuert die TV-Box den Videoplayer mpv fern (Pause, Spulen, Lautstärke ...)
 const MPV_SOCKET: &str = "/tmp/tvbox-mpv.sock";
 /// Port der Handy-Fernbedienung
@@ -29,6 +33,16 @@ const YT_FORMAT: &str = "bestvideo[height<=1080][fps<=30][vcodec^=avc1]+bestaudi
 const YT_CACHE_TIME: Duration = Duration::from_secs(30 * 60);
 /// So lange sind vorab ermittelte Video-Adressen gültig (YouTube erlaubt einige Stunden)
 const URL_CACHE_TIME: Duration = Duration::from_secs(2 * 60 * 60);
+/// Einstellungen für schnelles Spulen bei Online-Videos:
+/// - viel vorausladen und Bereits-Gesehenes behalten -> Spulen im geladenen Bereich ist sofort da
+/// - zum nächsten Schlüsselbild springen statt auf die exakte Sekunde (viel weniger Rechenarbeit)
+const MPV_STREAM_OPTS: &[(&str, &str)] = &[
+    ("cache", "yes"),
+    ("demuxer-max-bytes", "150MiB"),
+    ("demuxer-max-back-bytes", "75MiB"),
+    ("demuxer-readahead-secs", "60"),
+    ("hr-seek", "no"),
+];
 /// Hier lauscht der yt-dlp-Dauer-Dienst (tools/ytdlp_dienst.py)
 const YTDLP_SOCKET: &str = "/tmp/tvbox-ytdlp.sock";
 /// Mit dieser Version gibt sich die Box bei YouTube als Webseite aus
@@ -122,6 +136,8 @@ struct Shared {
     hover: Arc<AtomicI32>,
     resolving: Arc<AtomicBool>,
     tw_updated: Arc<Mutex<Option<Instant>>>,
+    /// Vorschaubild von dem, was gerade läuft (für "Läuft gerade" am Handy)
+    now_thumb: Arc<Mutex<String>>,
 }
 
 impl Shared {
@@ -142,6 +158,7 @@ impl Shared {
             hover: Arc::new(AtomicI32::new(-1)),
             resolving: Arc::new(AtomicBool::new(false)),
             tw_updated: Arc::new(Mutex::new(None)),
+            now_thumb: Arc::new(Mutex::new(String::new())),
         }
     }
 }
@@ -243,6 +260,9 @@ fn start_mpv(player: &Player, args: &[String]) {
     }
     let mut cmd = Command::new("mpv");
     cmd.arg("--fs");
+    for (key, value) in MPV_STREAM_OPTS {
+        cmd.arg(format!("--{key}={value}"));
+    }
     if cfg!(unix) {
         cmd.arg(format!("--input-ipc-server={MPV_SOCKET}"));
     }
@@ -671,6 +691,7 @@ fn apply_items(ui: &AppWindow, shared: &Shared, items: Vec<ItemData>, twitch: bo
             } else {
                 SharedString::new()
             });
+            prefetch_first_videos(shared, &items);
             *shared.yt_items.lock().unwrap() = items;
         }
     }
@@ -827,8 +848,34 @@ fn start_ytdlp_service() {
     }
 }
 
+/// Lädt die Adressen der ersten Videos einer Liste vorab – die werden am häufigsten angeklickt
+fn prefetch_first_videos(shared: &Shared, items: &[ItemData]) {
+    let urls: Vec<String> = items.iter().filter(|i| !i.live).take(4).map(|i| i.play_url.clone()).collect();
+    if urls.is_empty() {
+        return;
+    }
+    let shared = shared.clone();
+    thread::spawn(move || {
+        for url in urls {
+            // Warten, bis gerade nichts anderes vorgeladen wird (z. B. das ausgewählte Video)
+            for _ in 0..300 {
+                if !shared.resolving.load(Ordering::SeqCst) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(200));
+            }
+            // Läuft schon ein Video? Dann nicht dazwischenfunken.
+            if video_running(&shared) {
+                return;
+            }
+            resolve_video(&shared, &url);
+        }
+    });
+}
+
 /// Spielt ein YouTube-Video ab – vorab ermittelt sofort, sonst ganz normal über yt-dlp
 fn play_youtube(shared: &Shared, item: &ItemData) {
+    *shared.now_thumb.lock().unwrap() = item.thumb_url.clone();
     let shared = shared.clone();
     let item = item.clone();
     thread::spawn(move || play_youtube_now(&shared, &item));
@@ -1018,7 +1065,24 @@ fn play_disc(ui: &AppWindow, shared: &Shared) {
             return;
         }
     };
+    shared.now_thumb.lock().unwrap().clear();
     start_mpv(&shared.player, &args);
+
+    // Filme (DVD/Blu-ray): Fernseher an die Bildrate anpassen und danach zurückstellen
+    if matches!(disc, Disc::Dvd | Disc::Bluray) {
+        let shared = shared.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(5));
+            let fps = if embedded::is_active() { embedded::get_f64("container-fps") } else { mpv_get_f64("container-fps") };
+            if let Some(fps) = fps {
+                display::match_film(fps);
+            }
+            while video_running(&shared) {
+                thread::sleep(Duration::from_secs(1));
+            }
+            display::restore();
+        });
+    }
 
     // Wenn mpv sofort wieder zu ist, konnte die Disc nicht gelesen werden
     let shared = shared.clone();
@@ -1240,6 +1304,8 @@ fn eject_disc(shared: &Shared) {
 fn play_twitch(shared: &Shared, channel: &str) {
     let name = channel.to_lowercase().replace(' ', "");
     if !name.is_empty() {
+        *shared.now_thumb.lock().unwrap() =
+            format!("https://static-cdn.jtvnw.net/previews-ttv/live_user_{name}-440x248.jpg");
         start_mpv(&shared.player, &[TWITCH_FORMAT.to_string(), format!("https://www.twitch.tv/{name}")]);
     }
 }
@@ -1321,12 +1387,30 @@ fn handle_voice(input: &str, shared: &Shared, ui: &slint::Weak<AppWindow>) -> St
     } else if has("weiter") || has("fortsetzen") {
         mpv_command(r#"{"command":["set_property","pause",false]}"#);
         "Weiter".to_string()
+    } else if (has("lauter") || has("leiser")) && tv::enabled() {
+        let delta = if has("lauter") { 5 } else { -5 };
+        match tv::volume_step(delta) {
+            Some(volume) => format!("Lautstärke {volume}"),
+            None => "Fernseher antwortet nicht".to_string(),
+        }
     } else if has("lauter") {
         mpv_command(r#"{"command":["add","volume",10]}"#);
         "Lauter".to_string()
     } else if has("leiser") {
         mpv_command(r#"{"command":["add","volume",-10]}"#);
         "Leiser".to_string()
+    } else if has("stumm") && tv::enabled() {
+        tv::mute(true);
+        "Ton aus".to_string()
+    } else if full == "ton an" && tv::enabled() {
+        tv::mute(false);
+        "Ton an".to_string()
+    } else if has("fernseher") && (has("aus") || has("ausschalten")) && tv::enabled() {
+        tv::power(false);
+        "Fernseher wird ausgeschaltet".to_string()
+    } else if has("fernseher") && (has("an") || has("einschalten")) && tv::enabled() {
+        tv::power(true);
+        "Fernseher wird eingeschaltet".to_string()
     } else if has("auswerfen") {
         eject_disc(shared);
         "Disc wird ausgeworfen".to_string()
@@ -1374,11 +1458,83 @@ fn handle_voice(input: &str, shared: &Shared, ui: &slint::Weak<AppWindow>) -> St
     answer
 }
 
+/// Was läuft gerade? (für die Fernbedienung)
+fn now_playing(shared: &Shared) -> serde_json::Value {
+    let (title, pos, duration, paused) = if embedded::is_active() {
+        embedded::status()
+    } else if player_running(&shared.player) {
+        let values = mpv_get(&["media-title", "time-pos", "duration", "pause"]);
+        (
+            values[0].as_ref().and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            values[1].as_ref().and_then(|v| v.as_f64()).unwrap_or(0.0),
+            values[2].as_ref().and_then(|v| v.as_f64()).unwrap_or(0.0),
+            values[3].as_ref().and_then(|v| v.as_bool()).unwrap_or(false),
+        )
+    } else {
+        return serde_json::json!({ "active": false });
+    };
+    serde_json::json!({
+        "active": true,
+        "title": title,
+        "pos": pos,
+        "duration": duration,
+        "paused": paused,
+        "thumb": shared.now_thumb.lock().unwrap().clone(),
+    })
+}
+
+/// Fragt das externe mpv nach mehreren Werten (über seine Fernsteuer-Schnittstelle)
+#[cfg(unix)]
+fn mpv_get(props: &[&str]) -> Vec<Option<serde_json::Value>> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    let mut result = vec![None; props.len()];
+    let Ok(mut stream) = UnixStream::connect(MPV_SOCKET) else {
+        return result;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
+    let Ok(reader_stream) = stream.try_clone() else {
+        return result;
+    };
+    let mut reader = BufReader::new(reader_stream);
+    for (i, prop) in props.iter().enumerate() {
+        let id = 1000 + i;
+        let request = serde_json::json!({ "command": ["get_property", prop], "request_id": id });
+        if stream.write_all(format!("{request}\n").as_bytes()).is_err() {
+            break;
+        }
+        // mpv schickt nebenbei auch Ereignisse – nur die passende Antwort nehmen
+        for _ in 0..20 {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                break;
+            }
+            let Ok(answer) = serde_json::from_str::<serde_json::Value>(&line) else {
+                continue;
+            };
+            if answer.get("request_id").and_then(|v| v.as_u64()) == Some(id as u64) {
+                result[i] = answer.get("data").cloned();
+                break;
+            }
+        }
+    }
+    result
+}
+
+#[cfg(not(unix))]
+fn mpv_get(props: &[&str]) -> Vec<Option<serde_json::Value>> {
+    vec![None; props.len()]
+}
+
+fn mpv_get_f64(prop: &str) -> Option<f64> {
+    mpv_get(&[prop]).into_iter().next().flatten().and_then(|v| v.as_f64())
+}
+
 /// Welche Taste was im Video macht
 fn player_key_command(key: &str) -> Option<&'static str> {
     Some(match key {
-        "left" => r#"{"command":["seek",-10]}"#,
-        "right" => r#"{"command":["seek",10]}"#,
+        "left" => r#"{"command":["seek",-10,"relative+keyframes"]}"#,
+        "right" => r#"{"command":["seek",10,"relative+keyframes"]}"#,
         "up" | "volup" => r#"{"command":["add","volume",5]}"#,
         "down" | "voldown" => r#"{"command":["add","volume",-5]}"#,
         "ok" | "playpause" => r#"{"command":["cycle","pause"]}"#,
@@ -1390,6 +1546,14 @@ fn player_key_command(key: &str) -> Option<&'static str> {
 fn handle_key(key: &str, shared: &Shared, ui: &slint::Weak<AppWindow>) {
     if key == "eject" {
         eject_disc(shared);
+        return;
+    }
+    // Lautstärke direkt am Fernseher (RS-232), wenn eingeschaltet
+    if (key == "volup" || key == "voldown") && tv::enabled() {
+        let delta = if key == "volup" { 2 } else { -2 };
+        if let Some(volume) = tv::volume_step(delta) {
+            feedback(shared, ui, &format!("Lautstärke {volume}"));
+        }
         return;
     }
     // Home: egal was läuft, zurück zum Startbildschirm (schließt auch AirPlay)
@@ -1540,6 +1704,27 @@ fn serve(server: tiny_http::Server, shared: Shared, ui: slint::Weak<AppWindow>) 
             let name = read_body(&mut request);
             play_twitch(&shared, &name);
             tiny_http::Response::from_string("ok")
+        } else if url == "/status" {
+            // "Läuft gerade" für die Fernbedienung
+            let header = tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
+            tiny_http::Response::from_string(now_playing(&shared).to_string()).with_header(header)
+        } else if is_post && url == "/seek" {
+            // Zu einer Stelle springen (Prozent)
+            if let Ok(percent) = read_body(&mut request).parse::<f64>() {
+                let percent = percent.clamp(0.0, 100.0);
+                mpv_command(&format!(r#"{{"command":["seek",{percent},"absolute-percent+keyframes"]}}"#));
+            }
+            tiny_http::Response::from_string("ok")
+        } else if is_post && url == "/tilt" {
+            // Parallax: Fingerposition auf dem Touchpad ("x,y" je -1..1)
+            let body = read_body(&mut request);
+            let mut parts = body.split(',').map(|v| v.trim().parse::<f32>().unwrap_or(0.0));
+            let (x, y) = (parts.next().unwrap_or(0.0).clamp(-1.0, 1.0), parts.next().unwrap_or(0.0).clamp(-1.0, 1.0));
+            on_ui(&ui, &shared, move |ui, _| {
+                ui.set_tilt_x(x);
+                ui.set_tilt_y(y);
+            });
+            tiny_http::Response::from_string("ok")
         } else if is_post && url == "/voice" {
             // Sprachbefehl
             let text = read_body(&mut request);
@@ -1640,6 +1825,12 @@ fn settings_entries() -> Vec<(&'static str, SettingRow)> {
         ("version", row("Version", &app_version())),
         ("startton", row("Startton", an_aus(startsound_enabled()))),
         ("player", row("Eingebauter Player (Beta)", &player)),
+        ("toene", row("Navigations-Töne", an_aus(flag("toene", true)))),
+        ("bildrate", row("Bildrate an Filme anpassen", an_aus(flag("bildrate", true)))),
+        ("rs232", row("Fernseher-Steuerung (RS-232)", &match tv::device() {
+            None => "Kein Anschluss".to_string(),
+            Some(_) => an_aus(flag("rs232", false)).to_string(),
+        })),
         ("dev", row("Entwicklermodus", an_aus(flag("entwickler", false)))),
         ("update", row("Update installieren", "OK drücken")),
         ("restart", row("Menü neu starten", "")),
@@ -1770,6 +1961,8 @@ fn run_update(shared: Shared, ui: slint::Weak<AppWindow>) {
         }
 
         install_fonts(&repo);
+        // Den yt-dlp-Dienst beenden, damit nach dem Neustart die neue Version läuft
+        let _ = Command::new("pkill").args(["-f", "ytdlp_dienst.py"]).status();
         set_settings_status(&ui, "Update fertig – das Menü startet neu …");
         thread::sleep(Duration::from_secs(2));
         quit_app(&shared);
@@ -1784,6 +1977,38 @@ fn settings_activate(index: i32, ui: &AppWindow, shared: &Shared) {
             set_flag("player", !flag("player", false));
             ui.set_settings_status("Wirkt nach „Menü neu starten“".into());
             refresh_settings(ui);
+        }
+        "toene" => {
+            set_flag("toene", !flag("toene", true));
+            sounds::play("select");
+            refresh_settings(ui);
+        }
+        "bildrate" => {
+            set_flag("bildrate", !flag("bildrate", true));
+            refresh_settings(ui);
+        }
+        "rs232" => {
+            if tv::device().is_none() {
+                ui.set_settings_status("Kein serieller Anschluss gefunden".into());
+                return;
+            }
+            let on = !flag("rs232", false);
+            set_flag("rs232", on);
+            refresh_settings(ui);
+            if on {
+                ui.set_settings_status("Teste Verbindung zum Fernseher …".into());
+                let weak = ui.as_weak();
+                thread::spawn(move || {
+                    let text = if tv::test() {
+                        "Fernseher antwortet ✓ – Lauter/Leiser steuern jetzt den Fernseher"
+                    } else {
+                        "Keine Antwort vom Fernseher – Kabel und Berechtigung (dialout) prüfen"
+                    };
+                    set_settings_status(&weak, text);
+                });
+            } else {
+                ui.set_settings_status(SharedString::new());
+            }
         }
         "dev" => {
             set_flag("entwickler", !flag("entwickler", false));
@@ -1910,6 +2135,10 @@ fn main() -> Result<(), slint::PlatformError> {
 
     // yt-dlp-Dauer-Dienst starten (bleibt im Hintergrund wach)
     start_ytdlp_service();
+
+    // Navigations-Töne vorbereiten
+    sounds::init();
+    ui.on_sound(|kind| sounds::play(&kind));
 
     // Eingebauter Player (wenn in den Einstellungen eingeschaltet)
     if flag("player", false) && !embedded::init() {
@@ -2055,9 +2284,14 @@ fn main() -> Result<(), slint::PlatformError> {
     // YouTube: Video abspielen
     {
         let shared = shared.clone();
+        let weak = ui.as_weak();
         ui.on_yt_play(move |index| {
             let item = shared.yt_items.lock().unwrap().get(index as usize).cloned();
             if let Some(item) = item {
+                if let Some(ui) = weak.upgrade() {
+                    let ready = cached_urls(&shared, &item.play_url).is_some();
+                    show_toast(&ui, if ready { "Video startet …" } else { "Video wird geladen …" });
+                }
                 play_youtube(&shared, &item);
             }
         });
@@ -2100,7 +2334,10 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_tw_play(move |index| {
             let item = shared.tw_items.lock().unwrap().get(index as usize).cloned();
             match item {
-                Some(it) if it.live => start_mpv(&shared.player, &[TWITCH_FORMAT.to_string(), it.play_url]),
+                Some(it) if it.live => {
+                    *shared.now_thumb.lock().unwrap() = it.thumb_url.clone();
+                    start_mpv(&shared.player, &[TWITCH_FORMAT.to_string(), it.play_url]);
+                }
                 Some(_) => {
                     if let Some(ui) = weak.upgrade() {
                         show_toast(&ui, "Der Kanal ist gerade offline");
@@ -2384,6 +2621,9 @@ mod embedded {
             let _ = init.set_property("keep-open", "no");
             // Keine mpv-Einblendungen – wir zeichnen unsere eigene Anzeige
             let _ = init.set_property("osd-level", "0");
+            for (key, value) in super::MPV_STREAM_OPTS {
+                let _ = init.set_property(key, *value);
+            }
             Ok(())
         });
         match mpv {
@@ -2405,6 +2645,23 @@ mod embedded {
 
     pub fn hwdec() -> Option<String> {
         MPV.get()?.get_property::<String>("hwdec-current").ok()
+    }
+
+    pub fn get_f64(prop: &str) -> Option<f64> {
+        MPV.get()?.get_property::<f64>(prop).ok()
+    }
+
+    /// (Titel, Position, Länge, pausiert)
+    pub fn status() -> (String, f64, f64, bool) {
+        let Some(mpv) = MPV.get() else {
+            return (String::new(), 0.0, 0.0, false);
+        };
+        (
+            mpv.get_property::<String>("media-title").unwrap_or_default(),
+            mpv.get_property::<f64>("time-pos").unwrap_or(0.0),
+            mpv.get_property::<f64>("duration").unwrap_or(0.0),
+            mpv.get_property::<bool>("pause").unwrap_or(false),
+        )
     }
 
     /// Spielt etwas ab. Gibt false zurück, wenn der eingebaute Player aus ist.
@@ -2650,6 +2907,12 @@ mod embedded {
     }
     pub fn hwdec() -> Option<String> {
         None
+    }
+    pub fn get_f64(_prop: &str) -> Option<f64> {
+        None
+    }
+    pub fn status() -> (String, f64, f64, bool) {
+        (String::new(), 0.0, 0.0, false)
     }
     pub fn load(_args: &[String]) -> bool {
         false

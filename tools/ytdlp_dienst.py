@@ -44,13 +44,18 @@ def ydl_for(fmt):
         args = ["--js-runtimes", "node", "-q", "--no-warnings"]
         if fmt:
             args += ["-f", fmt]
-        instances[fmt] = yt_dlp.YoutubeDL(yt_dlp.parse_options(args).ydl_opts)
+        opts = yt_dlp.parse_options(args).ydl_opts
+        # Fehler nicht verschlucken, sondern als Meldung zurückgeben
+        opts["ignoreerrors"] = False
+        instances[fmt] = yt_dlp.YoutubeDL(opts)
     return instances[fmt]
 
 
 def resolve(url, fmt):
     with lock:
         info = ydl_for(fmt).extract_info(url, download=False)
+    if not info:
+        raise RuntimeError("yt-dlp hat keine Infos geliefert")
     if info.get("requested_formats"):
         urls = [f["url"] for f in info["requested_formats"] if f.get("url")]
     elif info.get("url"):
