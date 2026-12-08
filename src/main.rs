@@ -29,6 +29,8 @@ const YT_FORMAT: &str = "bestvideo[height<=1080][fps<=30][vcodec^=avc1]+bestaudi
 const YT_CACHE_TIME: Duration = Duration::from_secs(30 * 60);
 /// So lange sind vorab ermittelte Video-Adressen gültig (YouTube erlaubt einige Stunden)
 const URL_CACHE_TIME: Duration = Duration::from_secs(2 * 60 * 60);
+/// Hier lauscht der yt-dlp-Dauer-Dienst (tools/ytdlp_dienst.py)
+const YTDLP_SOCKET: &str = "/tmp/tvbox-ytdlp.sock";
 /// Mit dieser Version gibt sich die Box bei YouTube als Webseite aus
 const YT_CLIENT_VERSION: &str = "2.20251201.01.00";
 /// Öffentliche Client-ID der Twitch-Webseite (wird auch von yt-dlp und streamlink benutzt)
@@ -184,6 +186,10 @@ fn apps() -> Vec<AppInfo> {
 // ---------------------------------------------------------------------------
 
 fn start_mpv(player: &Player, args: &[String]) {
+    // Eingebauter Player aktiv? Dann spielt das Menü selbst ab.
+    if embedded::load(args) {
+        return;
+    }
     let mut guard = player.lock().unwrap();
     // Läuft schon ein Video? Dann vorher beenden.
     if let Some(child) = guard.as_mut() {
@@ -202,6 +208,11 @@ fn start_mpv(player: &Player, args: &[String]) {
     }
 }
 
+/// Läuft gerade ein Video – egal ob im eingebauten Player oder im externen mpv?
+fn video_running(shared: &Shared) -> bool {
+    embedded::is_active() || player_running(&shared.player)
+}
+
 fn player_running(player: &Player) -> bool {
     let mut guard = player.lock().unwrap();
     let running = match guard.as_mut() {
@@ -217,6 +228,9 @@ fn player_running(player: &Player) -> bool {
 /// Schickt einen Befehl an das laufende mpv
 #[cfg(unix)]
 fn mpv_command(json: &str) {
+    if embedded::command(json) {
+        return;
+    }
     use std::io::Write;
     use std::os::unix::net::UnixStream;
     if let Ok(mut stream) = UnixStream::connect(MPV_SOCKET) {
@@ -691,35 +705,102 @@ fn resolve_video(shared: &Shared, url: &str) {
     if fresh || shared.resolving.swap(true, Ordering::SeqCst) {
         return;
     }
+    // Erst den schnellen Dauer-Dienst fragen, sonst yt-dlp neu starten
+    let urls = ytdlp_service_resolve(url).or_else(|| ytdlp_cli_resolve(url));
+    shared.resolving.store(false, Ordering::SeqCst);
+    if let Some(urls) = urls {
+        shared.url_cache.lock().unwrap().insert(url.to_string(), (Instant::now(), urls));
+    }
+}
+
+fn cached_urls(shared: &Shared, url: &str) -> Option<Vec<String>> {
+    shared
+        .url_cache
+        .lock()
+        .unwrap()
+        .get(url)
+        .filter(|(time, _)| time.elapsed() < URL_CACHE_TIME)
+        .map(|(_, urls)| urls.clone())
+}
+
+/// Fragt den yt-dlp-Dauer-Dienst (schnell, weil er schon geladen und aufgewärmt ist)
+#[cfg(unix)]
+fn ytdlp_service_resolve(url: &str) -> Option<Vec<String>> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    let mut stream = UnixStream::connect(YTDLP_SOCKET).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(45))).ok()?;
+    let request = serde_json::json!({ "url": url, "format": YT_FORMAT }).to_string();
+    stream.write_all(request.as_bytes()).ok()?;
+    stream.write_all(b"\n").ok()?;
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).ok()?;
+    let answer: serde_json::Value = serde_json::from_str(&line).ok()?;
+    let urls: Vec<String> = answer
+        .get("urls")?
+        .as_array()?
+        .iter()
+        .filter_map(|u| u.as_str().map(String::from))
+        .collect();
+    if urls.is_empty() { None } else { Some(urls) }
+}
+
+#[cfg(not(unix))]
+fn ytdlp_service_resolve(_url: &str) -> Option<Vec<String>> {
+    None
+}
+
+/// Langsame Ersatzlösung: yt-dlp einmal neu starten
+fn ytdlp_cli_resolve(url: &str) -> Option<Vec<String>> {
     let output = Command::new("yt-dlp")
         .args(["--no-warnings", "-f", YT_FORMAT, "-g", url])
-        .output();
-    shared.resolving.store(false, Ordering::SeqCst);
-    if let Ok(o) = output {
-        if o.status.success() {
-            let urls: Vec<String> = String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .map(|l| l.trim().to_string())
-                .filter(|l| l.starts_with("http"))
-                .collect();
-            if !urls.is_empty() {
-                shared.url_cache.lock().unwrap().insert(url.to_string(), (Instant::now(), urls));
-            }
-        }
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let urls: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| l.starts_with("http"))
+        .collect();
+    if urls.is_empty() { None } else { Some(urls) }
+}
+
+/// Startet den yt-dlp-Dauer-Dienst (falls er nicht schon läuft)
+fn start_ytdlp_service() {
+    let Some(script) = repo_dir().map(|d| d.join("tools/ytdlp_dienst.py")) else {
+        return;
+    };
+    if script.exists() {
+        let _ = Command::new("python3")
+            .arg(script)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
     }
 }
 
 /// Spielt ein YouTube-Video ab – vorab ermittelt sofort, sonst ganz normal über yt-dlp
 fn play_youtube(shared: &Shared, item: &ItemData) {
-    let cached = shared
-        .url_cache
-        .lock()
-        .unwrap()
-        .get(&item.play_url)
-        .filter(|(time, _)| time.elapsed() < URL_CACHE_TIME)
-        .map(|(_, urls)| urls.clone());
+    let shared = shared.clone();
+    let item = item.clone();
+    thread::spawn(move || play_youtube_now(&shared, &item));
+}
 
-    let Some(urls) = cached else {
+fn play_youtube_now(shared: &Shared, item: &ItemData) {
+    // Wird das Video gerade schon vorgeladen? Dann kurz darauf warten.
+    for _ in 0..150 {
+        if !shared.resolving.load(Ordering::SeqCst) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    if cached_urls(shared, &item.play_url).is_none() {
+        resolve_video(shared, &item.play_url);
+    }
+    let Some(urls) = cached_urls(shared, &item.play_url) else {
         start_mpv(&shared.player, &[item.play_url.clone()]);
         return;
     };
@@ -736,7 +817,7 @@ fn play_youtube(shared: &Shared, item: &ItemData) {
     let url = item.play_url.clone();
     thread::spawn(move || {
         thread::sleep(Duration::from_secs(4));
-        if !player_running(&shared.player) {
+        if !video_running(&shared) {
             shared.url_cache.lock().unwrap().remove(&url);
             start_mpv(&shared.player, &[url]);
         }
@@ -851,7 +932,7 @@ fn disc_changed(ui: &AppWindow, disc: Disc) {
 fn watch_disc(shared: Shared, ui: slint::Weak<AppWindow>) {
     let mut last = Disc::None;
     loop {
-        if !player_running(&shared.player) {
+        if !video_running(&shared) {
             let now = detect_disc();
             if now != last {
                 last = now;
@@ -895,7 +976,7 @@ fn play_disc(ui: &AppWindow, shared: &Shared) {
     let weak = ui.as_weak();
     thread::spawn(move || {
         thread::sleep(Duration::from_secs(6));
-        if !player_running(&shared.player) {
+        if !video_running(&shared) {
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(ui) = weak.upgrade() {
                     show_toast(&ui, "Disc konnte nicht abgespielt werden");
@@ -1083,7 +1164,7 @@ fn local_ip() -> Option<String> {
 
 /// Beendet ein laufendes Video
 fn stop_player(shared: &Shared) {
-    if player_running(&shared.player) {
+    if video_running(&shared) {
         mpv_command(r#"{"command":["quit"]}"#);
         thread::sleep(Duration::from_millis(300));
     }
@@ -1156,7 +1237,7 @@ fn on_ui(ui: &slint::Weak<AppWindow>, shared: &Shared, f: impl FnOnce(&AppWindow
 
 /// Zeigt eine Rückmeldung auf dem Fernseher (über dem Video oder im Menü)
 fn feedback(shared: &Shared, ui: &slint::Weak<AppWindow>, text: &str) {
-    if player_running(&shared.player) {
+    if video_running(&shared) {
         let msg = text.replace('\\', "").replace('"', "'");
         mpv_command(&format!(r#"{{"command":["show-text","{msg}",3000]}}"#));
     } else {
@@ -1244,6 +1325,19 @@ fn handle_voice(input: &str, shared: &Shared, ui: &slint::Weak<AppWindow>) -> St
     answer
 }
 
+/// Welche Taste was im Video macht
+fn player_key_command(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "left" => r#"{"command":["seek",-10]}"#,
+        "right" => r#"{"command":["seek",10]}"#,
+        "up" | "volup" => r#"{"command":["add","volume",5]}"#,
+        "down" | "voldown" => r#"{"command":["add","volume",-5]}"#,
+        "ok" | "playpause" => r#"{"command":["cycle","pause"]}"#,
+        "back" | "home" => r#"{"command":["quit"]}"#,
+        _ => return None,
+    })
+}
+
 fn handle_key(key: &str, shared: &Shared, ui: &slint::Weak<AppWindow>) {
     if key == "eject" {
         eject_disc(shared);
@@ -1255,7 +1349,7 @@ fn handle_key(key: &str, shared: &Shared, ui: &slint::Weak<AppWindow>) {
         return;
     }
     // YouTube TV ist offen (und kein Video von mpv) -> Tasten gehen an den Browser
-    if player_running(&shared.browser) && !player_running(&shared.player) {
+    if player_running(&shared.browser) && !video_running(&shared) {
         // Am besten über die virtuelle Tastatur, sonst über das DevTools-Protokoll
         if !vkbd::press(key) {
             let key = key.to_string();
@@ -1263,18 +1357,12 @@ fn handle_key(key: &str, shared: &Shared, ui: &slint::Weak<AppWindow>) {
         }
         return;
     }
-    if player_running(&shared.player) {
+    if video_running(&shared) {
         // Ein Video läuft -> Tasten steuern den Player
-        let cmd = match key {
-            "left" => r#"{"command":["seek",-10]}"#,
-            "right" => r#"{"command":["seek",10]}"#,
-            "up" | "volup" => r#"{"command":["add","volume",5]}"#,
-            "down" | "voldown" => r#"{"command":["add","volume",-5]}"#,
-            "ok" | "playpause" => r#"{"command":["cycle","pause"]}"#,
-            "back" | "home" => r#"{"command":["quit"]}"#,
-            _ => return,
-        };
-        mpv_command(cmd);
+        if let Some(cmd) = player_key_command(key) {
+            mpv_command(cmd);
+            on_ui(ui, shared, |ui, _| embedded::show_osd(ui));
+        }
     } else {
         // Kein Video -> Tasten steuern das Menü
         let key = key.to_string();
@@ -1431,18 +1519,31 @@ fn repo_dir() -> Option<PathBuf> {
 }
 
 /// Ist der Startton eingeschaltet? (Standard: ja)
-fn startsound_enabled() -> bool {
+/// Liest einen An/Aus-Schalter aus ~/.config/tvbox/<name>.txt
+fn flag(name: &str, default: bool) -> bool {
     config_dir()
-        .and_then(|d| std::fs::read_to_string(d.join("startton.txt")).ok())
-        .map(|t| t.trim() != "aus")
-        .unwrap_or(true)
+        .and_then(|d| std::fs::read_to_string(d.join(format!("{name}.txt"))).ok())
+        .map(|t| t.trim() == "an")
+        .unwrap_or(default)
+}
+
+fn set_flag(name: &str, on: bool) {
+    if let Some(dir) = config_dir() {
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join(format!("{name}.txt")), if on { "an" } else { "aus" });
+    }
+}
+
+fn startsound_enabled() -> bool {
+    flag("startton", true)
 }
 
 fn set_startsound(on: bool) {
-    if let Some(dir) = config_dir() {
-        let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(dir.join("startton.txt"), if on { "an" } else { "aus" });
-    }
+    set_flag("startton", on);
+}
+
+fn an_aus(on: bool) -> &'static str {
+    if on { "An" } else { "Aus" }
 }
 
 fn play_start_sound() {
@@ -1471,21 +1572,35 @@ fn row(label: &str, value: &str) -> SettingRow {
     SettingRow { label: label.into(), value: value.into() }
 }
 
-fn settings_rows() -> Vec<SettingRow> {
+/// Alle Zeilen der Einstellungen: (Kennung, Anzeige)
+fn settings_entries() -> Vec<(&'static str, SettingRow)> {
     let ip = local_ip();
     let ip_text = ip.clone().unwrap_or_else(|| "keine Verbindung".to_string());
     let remote = ip.map(|ip| format!("http://{ip}:{REMOTE_PORT}")).unwrap_or_default();
+    let player = if embedded::is_ready() {
+        "An".to_string()
+    } else if flag("player", false) {
+        "An (nach Neustart)".to_string()
+    } else {
+        "Aus".to_string()
+    };
     vec![
-        row("IP-Adresse", &ip_text),
-        row("Fernbedienung", &remote),
-        row("Fernbedienung mit Sprachtaste", &format!("https://tvbox.local:{REMOTE_HTTPS_PORT}")),
-        row("Version", &app_version()),
-        row("Startton", if startsound_enabled() { "An" } else { "Aus" }),
-        row("Update installieren", "OK drücken"),
-        row("Menü neu starten", ""),
-        row("Box neu starten", ""),
-        row("Ausschalten", ""),
+        ("ip", row("IP-Adresse", &ip_text)),
+        ("remote", row("Fernbedienung", &remote)),
+        ("remote-https", row("Fernbedienung mit Sprachtaste", &format!("https://tvbox.local:{REMOTE_HTTPS_PORT}"))),
+        ("version", row("Version", &app_version())),
+        ("startton", row("Startton", an_aus(startsound_enabled()))),
+        ("player", row("Eingebauter Player (Beta)", &player)),
+        ("dev", row("Entwicklermodus", an_aus(flag("entwickler", false)))),
+        ("update", row("Update installieren", "OK drücken")),
+        ("restart", row("Menü neu starten", "")),
+        ("reboot", row("Box neu starten", "")),
+        ("poweroff", row("Ausschalten", "")),
     ]
+}
+
+fn settings_rows() -> Vec<SettingRow> {
+    settings_entries().into_iter().map(|(_, row)| row).collect()
 }
 
 fn refresh_settings(ui: &AppWindow) {
@@ -1589,8 +1704,19 @@ fn run_update(shared: Shared, ui: slint::Weak<AppWindow>) {
 
 /// Eine Zeile in den Einstellungen wurde mit OK gewählt
 fn settings_activate(index: i32, ui: &AppWindow, shared: &Shared) {
-    match index {
-        4 => {
+    let id = settings_entries().get(index as usize).map(|(id, _)| *id).unwrap_or("");
+    match id {
+        "player" => {
+            set_flag("player", !flag("player", false));
+            ui.set_settings_status("Wirkt nach „Menü neu starten“".into());
+            refresh_settings(ui);
+        }
+        "dev" => {
+            set_flag("entwickler", !flag("entwickler", false));
+            ui.set_dev_visible(flag("entwickler", false));
+            refresh_settings(ui);
+        }
+        "startton" => {
             let on = !startsound_enabled();
             set_startsound(on);
             if on {
@@ -1598,14 +1724,14 @@ fn settings_activate(index: i32, ui: &AppWindow, shared: &Shared) {
             }
             refresh_settings(ui);
         }
-        5 => run_update(shared.clone(), ui.as_weak()),
-        6 => {
+        "update" => run_update(shared.clone(), ui.as_weak()),
+        "restart" => {
             ui.set_settings_status("Menü startet neu …".into());
             quit_app(shared);
         }
-        7 | 8 => {
-            let action = if index == 7 { "reboot" } else { "poweroff" };
-            ui.set_settings_status(if index == 7 { "Box startet neu …".into() } else { "Box wird ausgeschaltet …".into() });
+        "reboot" | "poweroff" => {
+            let action = id;
+            ui.set_settings_status(if id == "reboot" { "Box startet neu …".into() } else { "Box wird ausgeschaltet …".into() });
             stop_player(shared);
             let ok = Command::new("systemctl").arg(action).status().map(|s| s.success()).unwrap_or(false);
             if !ok {
@@ -1614,6 +1740,71 @@ fn settings_activate(index: i32, ui: &AppWindow, shared: &Shared) {
         }
         _ => {}
     }
+}
+
+// ---------------------------------------------------------------------------
+// Entwicklermodus: Bilder pro Sekunde, CPU, RAM
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    /// Wie oft das Menü seit der letzten Messung neu gezeichnet wurde
+    static FRAMES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Letzte CPU-Messung (gesamt, untätig)
+    static LAST_CPU: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Liest die CPU-Zeiten aus /proc/stat: (gesamt, untätig)
+fn read_cpu() -> Option<(u64, u64)> {
+    let text = std::fs::read_to_string("/proc/stat").ok()?;
+    let line = text.lines().next()?;
+    let values: Vec<u64> = line.split_whitespace().skip(1).filter_map(|v| v.parse().ok()).collect();
+    if values.len() < 5 {
+        return None;
+    }
+    let total: u64 = values.iter().take(8).sum();
+    let idle = values[3] + values[4];
+    Some((total, idle))
+}
+
+/// Liest einen Wert in kB aus einer /proc-Datei, z. B. "MemAvailable:"
+fn proc_kb(file: &str, key: &str) -> Option<u64> {
+    let text = std::fs::read_to_string(file).ok()?;
+    text.lines()
+        .find(|l| l.starts_with(key))?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
+}
+
+fn dev_stats_text() -> String {
+    let fps = FRAMES.with(|f| f.replace(0));
+
+    let cpu = match read_cpu() {
+        Some((total, idle)) => {
+            let (last_total, last_idle) = LAST_CPU.with(|c| c.replace((total, idle)));
+            let dt = total.saturating_sub(last_total);
+            let di = idle.saturating_sub(last_idle);
+            if last_total == 0 || dt == 0 { "–".to_string() } else { format!("{} %", 100 - di * 100 / dt) }
+        }
+        None => "–".to_string(),
+    };
+
+    let ram = match (proc_kb("/proc/meminfo", "MemTotal:"), proc_kb("/proc/meminfo", "MemAvailable:")) {
+        (Some(total), Some(avail)) => format!("{} / {} MB", (total - avail) / 1024, total / 1024),
+        _ => "–".to_string(),
+    };
+    let app = proc_kb("/proc/self/status", "VmRSS:")
+        .map(|kb| format!("{} MB", kb / 1024))
+        .unwrap_or_else(|| "–".to_string());
+
+    let player = if embedded::is_ready() {
+        format!("eingebaut ({})", embedded::hwdec().unwrap_or_else(|| "–".to_string()))
+    } else {
+        "extern (mpv)".to_string()
+    };
+
+    format!("FPS {fps}   ·   CPU {cpu}   ·   RAM {ram}   ·   Menü {app}   ·   Player: {player}")
 }
 
 // ---------------------------------------------------------------------------
@@ -1642,6 +1833,69 @@ fn main() -> Result<(), slint::PlatformError> {
 
     // Virtuelle Tastatur, damit die Fernbedienung auch YouTube TV steuern kann
     vkbd::init();
+
+    // yt-dlp-Dauer-Dienst starten (bleibt im Hintergrund wach)
+    start_ytdlp_service();
+
+    // Eingebauter Player (wenn in den Einstellungen eingeschaltet)
+    if flag("player", false) && !embedded::init() {
+        eprintln!("Eingebauter Player nicht verfügbar – nutze externes mpv");
+    }
+
+    // Beim Zeichnen: Video unter das Menü malen und Bilder zählen
+    {
+        let weak = ui.as_weak();
+        let _ = ui.window().set_rendering_notifier(move |state, api| match state {
+            slint::RenderingState::BeforeRendering => embedded::render(api, &weak),
+            slint::RenderingState::AfterRendering => FRAMES.with(|f| f.set(f.get() + 1)),
+            _ => {}
+        });
+    }
+
+    // Player-Anzeige aktualisieren (2x pro Sekunde)
+    let player_timer = Timer::default();
+    {
+        let weak = ui.as_weak();
+        player_timer.start(TimerMode::Repeated, Duration::from_millis(500), move || {
+            if let Some(ui) = weak.upgrade() {
+                embedded::poll(&ui);
+            }
+        });
+    }
+
+    // Entwicklermodus (1x pro Sekunde)
+    ui.set_dev_visible(flag("entwickler", false));
+    let dev_timer = Timer::default();
+    {
+        let weak = ui.as_weak();
+        dev_timer.start(TimerMode::Repeated, Duration::from_secs(1), move || {
+            if let Some(ui) = weak.upgrade() {
+                if ui.get_dev_visible() {
+                    ui.set_dev_text(dev_stats_text().into());
+                    ui.window().request_redraw();
+                }
+            }
+        });
+    }
+
+    // Tasten an der Box, während ein Video im eingebauten Player läuft
+    {
+        let shared = shared.clone();
+        let weak = ui.as_weak();
+        ui.on_player_key(move |key| {
+            let key = key.to_string();
+            if key == "home" {
+                go_home(&shared, &weak);
+                return;
+            }
+            if let Some(cmd) = player_key_command(&key) {
+                mpv_command(cmd);
+            }
+            if let Some(ui) = weak.upgrade() {
+                embedded::show_osd(&ui);
+            }
+        });
+    }
 
     // Adresse der Fernbedienung unten im Menü anzeigen
     if let Some(ip) = local_ip() {
@@ -1949,4 +2203,354 @@ mod vkbd {
     pub fn press(_key: &str) -> bool {
         false
     }
+}
+
+// ---------------------------------------------------------------------------
+// Eingebauter Player (libmpv)
+// Das Video wird direkt UNTER das Menü gezeichnet – wie beim Apple TV gehört der
+// Player dann zur Oberfläche, statt ein eigenes Programm zu sein.
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+mod embedded {
+    use super::{AppWindow, YT_FORMAT};
+    use libmpv2::Mpv;
+    use libmpv2::render::{OpenGLInitParams, RenderContext, RenderParam, RenderParamApiType};
+    use slint::ComponentHandle;
+    use std::cell::{Cell, RefCell};
+    use std::ffi::{CString, c_void};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    static MPV: OnceLock<Mpv> = OnceLock::new();
+    /// Adresse von eglGetProcAddress (damit findet mpv die OpenGL-Funktionen)
+    static EGL_GET_PROC: OnceLock<usize> = OnceLock::new();
+    /// Soll gerade ein Video gezeigt werden?
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+    /// Hat das aktuelle Video schon wirklich angefangen?
+    static PLAYED: AtomicBool = AtomicBool::new(false);
+    static LOADED_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+    thread_local! {
+        static RENDER: RefCell<Option<RenderContext>> = const { RefCell::new(None) };
+        static OSD_GENERATION: Cell<u64> = const { Cell::new(0) };
+    }
+
+    fn load_egl() -> Option<usize> {
+        unsafe {
+            let lib = libc::dlopen(c"libEGL.so.1".as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL);
+            if lib.is_null() {
+                return None;
+            }
+            let sym = libc::dlsym(lib, c"eglGetProcAddress".as_ptr());
+            if sym.is_null() { None } else { Some(sym as usize) }
+        }
+    }
+
+    fn gl_proc(egl_get_proc: &usize, name: &str) -> *mut c_void {
+        let Ok(name) = CString::new(name) else {
+            return std::ptr::null_mut();
+        };
+        let f: extern "C" fn(*const std::ffi::c_char) -> *mut c_void = unsafe { std::mem::transmute(*egl_get_proc) };
+        f(name.as_ptr())
+    }
+
+    /// Einmal beim Start: mpv als Bibliothek laden
+    pub fn init() -> bool {
+        if MPV.get().is_some() {
+            return true;
+        }
+        let Some(egl) = load_egl() else {
+            return false;
+        };
+        let _ = EGL_GET_PROC.set(egl);
+        let mpv = Mpv::with_initializer(|init| {
+            init.set_property("vo", "libmpv")?;
+            let _ = init.set_property("hwdec", "auto-safe");
+            let _ = init.set_property("ytdl", "yes");
+            let _ = init.set_property("ytdl-format", YT_FORMAT);
+            let _ = init.set_property("ytdl-raw-options", "js-runtimes=node");
+            // Nicht auf den richtigen Moment für das nächste Bild warten – das Menü soll flüssig bleiben
+            let _ = init.set_property("video-timing-offset", "0");
+            let _ = init.set_property("idle", "yes");
+            let _ = init.set_property("keep-open", "no");
+            // Keine mpv-Einblendungen – wir zeichnen unsere eigene Anzeige
+            let _ = init.set_property("osd-level", "0");
+            Ok(())
+        });
+        match mpv {
+            Ok(mpv) => MPV.set(mpv).is_ok(),
+            Err(e) => {
+                eprintln!("libmpv konnte nicht gestartet werden: {e:?}");
+                false
+            }
+        }
+    }
+
+    pub fn is_ready() -> bool {
+        MPV.get().is_some()
+    }
+
+    pub fn is_active() -> bool {
+        ACTIVE.load(Ordering::SeqCst)
+    }
+
+    pub fn hwdec() -> Option<String> {
+        MPV.get()?.get_property::<String>("hwdec-current").ok()
+    }
+
+    /// Spielt etwas ab. Gibt false zurück, wenn der eingebaute Player aus ist.
+    pub fn load(args: &[String]) -> bool {
+        let Some(mpv) = MPV.get() else {
+            return false;
+        };
+        // Einstellungen vom letzten Video zurücksetzen
+        let _ = mpv.set_property("vid", "auto");
+        let _ = mpv.set_property("audio-files", "");
+        let _ = mpv.set_property("force-media-title", "");
+        let _ = mpv.set_property("ytdl-format", YT_FORMAT);
+
+        let mut url = None;
+        for arg in args {
+            let Some(option) = arg.strip_prefix("--") else {
+                url = Some(arg.as_str());
+                continue;
+            };
+            let (key, value) = match option.split_once('=') {
+                Some((k, v)) => (k, v),
+                None => match option.strip_prefix("no-") {
+                    Some(k) => (k, "no"),
+                    None => (option, "yes"),
+                },
+            };
+            match key {
+                "fs" | "force-window" | "input-ipc-server" => {}
+                "audio-file" => {
+                    let _ = mpv.set_property("audio-files", value);
+                }
+                _ => {
+                    let _ = mpv.set_property(key, value);
+                }
+            }
+        }
+        let Some(url) = url else {
+            return false;
+        };
+
+        *LOADED_AT.lock().unwrap() = Some(Instant::now());
+        PLAYED.store(false, Ordering::SeqCst);
+        ACTIVE.store(true, Ordering::SeqCst);
+        if mpv.command("loadfile", &[url, "replace"]).is_err() {
+            ACTIVE.store(false, Ordering::SeqCst);
+        }
+        true
+    }
+
+    /// Nimmt einen Befehl im mpv-JSON-Format entgegen. false = eingebauter Player ist aus.
+    pub fn command(json: &str) -> bool {
+        let Some(mpv) = MPV.get() else {
+            return false;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
+            return true;
+        };
+        let Some(list) = value.get("command").and_then(|c| c.as_array()) else {
+            return true;
+        };
+        let parts: Vec<String> = list
+            .iter()
+            .map(|v| match v {
+                serde_json::Value::String(s) => s.clone(),
+                serde_json::Value::Bool(b) => if *b { "yes".to_string() } else { "no".to_string() },
+                other => other.to_string(),
+            })
+            .collect();
+        let Some((name, args)) = parts.split_first() else {
+            return true;
+        };
+        // "quit" würde mpv komplett beenden – im eingebauten Player heißt das nur "stoppen"
+        let name = match name.as_str() {
+            "quit" => "stop",
+            "set_property" => "set",
+            other => other,
+        };
+        let args: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        let _ = mpv.command(name, &args);
+        if name == "stop" {
+            ACTIVE.store(false, Ordering::SeqCst);
+        }
+        true
+    }
+
+    /// Wird vor jedem Bild des Menüs aufgerufen: malt das Video darunter
+    pub fn render(api: &slint::GraphicsAPI<'_>, weak: &slint::Weak<AppWindow>) {
+        let slint::GraphicsAPI::NativeOpenGL { .. } = api else {
+            return;
+        };
+        let Some(mpv) = MPV.get() else {
+            return;
+        };
+        RENDER.with(|cell| {
+            let mut render = cell.borrow_mut();
+            if render.is_none() {
+                let Some(&egl) = EGL_GET_PROC.get() else {
+                    return;
+                };
+                let mut handle = mpv.ctx;
+                let created = RenderContext::new(
+                    unsafe { handle.as_mut() },
+                    vec![
+                        RenderParam::ApiType(RenderParamApiType::OpenGl),
+                        RenderParam::InitParams(OpenGLInitParams { get_proc_address: gl_proc, ctx: egl }),
+                    ],
+                );
+                match created {
+                    Ok(mut ctx) => {
+                        // Neues Videobild fertig -> Menü neu zeichnen lassen
+                        let weak = weak.clone();
+                        ctx.set_update_callback(move || {
+                            let weak = weak.clone();
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(ui) = weak.upgrade() {
+                                    ui.window().request_redraw();
+                                }
+                            });
+                        });
+                        *render = Some(ctx);
+                    }
+                    Err(e) => {
+                        eprintln!("Video-Zeichnen nicht möglich: {e:?}");
+                        return;
+                    }
+                }
+            }
+            if !ACTIVE.load(Ordering::SeqCst) {
+                return;
+            }
+            let (Some(ctx), Some(ui)) = (render.as_ref(), weak.upgrade()) else {
+                return;
+            };
+            let size = ui.window().size();
+            let (w, h) = (size.width as i32, size.height as i32);
+            let _ = ctx.render::<usize>(0, w, h, true);
+            restore_gl(w, h);
+        });
+    }
+
+    /// mpv verstellt beim Zeichnen ein paar OpenGL-Einstellungen – für das Menü zurücksetzen
+    fn restore_gl(w: i32, h: i32) {
+        let Some(egl) = EGL_GET_PROC.get() else {
+            return;
+        };
+        let bind = gl_proc(egl, "glBindFramebuffer");
+        let viewport = gl_proc(egl, "glViewport");
+        unsafe {
+            if !bind.is_null() {
+                let f: extern "C" fn(u32, u32) = std::mem::transmute(bind);
+                f(0x8D40, 0); // GL_FRAMEBUFFER -> Bildschirm
+            }
+            if !viewport.is_null() {
+                let f: extern "C" fn(i32, i32, i32, i32) = std::mem::transmute(viewport);
+                f(0, 0, w, h);
+            }
+        }
+    }
+
+    fn time_text(seconds: f64) -> String {
+        let s = seconds.max(0.0) as u64;
+        if s >= 3600 {
+            format!("{}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
+        } else {
+            format!("{}:{:02}", s / 60, s % 60)
+        }
+    }
+
+    /// Fragt mpv regelmäßig nach dem Stand und aktualisiert die Anzeige
+    pub fn poll(ui: &AppWindow) {
+        let Some(mpv) = MPV.get() else {
+            return;
+        };
+        let idle = mpv.get_property::<bool>("idle-active").unwrap_or(true);
+        if !idle {
+            PLAYED.store(true, Ordering::SeqCst);
+        }
+        let since = LOADED_AT.lock().unwrap().map(|t| t.elapsed()).unwrap_or(Duration::MAX);
+        let mut active = ACTIVE.load(Ordering::SeqCst);
+        if active && idle && (PLAYED.load(Ordering::SeqCst) || since > Duration::from_secs(25)) {
+            // Video zu Ende (oder ließ sich nicht laden)
+            active = false;
+            ACTIVE.store(false, Ordering::SeqCst);
+        }
+        if ui.get_video_active() != active {
+            ui.set_video_active(active);
+            if active {
+                show_osd(ui);
+            }
+        }
+        if !active {
+            return;
+        }
+
+        let pos = mpv.get_property::<f64>("time-pos").unwrap_or(0.0);
+        let duration = mpv.get_property::<f64>("duration").unwrap_or(0.0);
+        let paused = mpv.get_property::<bool>("pause").unwrap_or(false);
+        let title = mpv.get_property::<String>("media-title").unwrap_or_default();
+
+        ui.set_video_loading(idle || (pos <= 0.0 && duration <= 0.0 && !paused));
+        ui.set_video_paused(paused);
+        ui.set_video_title(title.into());
+        ui.set_video_time(time_text(pos).into());
+        if duration > 0.0 {
+            ui.set_video_progress((pos / duration).clamp(0.0, 1.0) as f32);
+            ui.set_video_remaining(format!("-{}", time_text(duration - pos)).into());
+        } else {
+            ui.set_video_progress(0.0);
+            ui.set_video_remaining("LIVE".into());
+        }
+    }
+
+    /// Zeigt Titel und Fortschrittsbalken für ein paar Sekunden
+    pub fn show_osd(ui: &AppWindow) {
+        let generation = OSD_GENERATION.with(|g| {
+            g.set(g.get() + 1);
+            g.get()
+        });
+        ui.set_osd_visible(true);
+        let weak = ui.as_weak();
+        slint::Timer::single_shot(Duration::from_secs(4), move || {
+            if OSD_GENERATION.with(|g| g.get()) == generation {
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_osd_visible(false);
+                }
+            }
+        });
+    }
+}
+
+/// Auf Windows gibt es den eingebauten Player (noch) nicht
+#[cfg(not(target_os = "linux"))]
+mod embedded {
+    use super::AppWindow;
+    pub fn init() -> bool {
+        false
+    }
+    pub fn is_ready() -> bool {
+        false
+    }
+    pub fn is_active() -> bool {
+        false
+    }
+    pub fn hwdec() -> Option<String> {
+        None
+    }
+    pub fn load(_args: &[String]) -> bool {
+        false
+    }
+    pub fn command(_json: &str) -> bool {
+        false
+    }
+    pub fn render(_api: &slint::GraphicsAPI<'_>, _weak: &slint::Weak<AppWindow>) {}
+    pub fn poll(_ui: &AppWindow) {}
+    pub fn show_osd(_ui: &AppWindow) {}
 }

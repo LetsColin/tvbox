@@ -368,7 +368,8 @@ export component AppWindow inherits Window {
     title: "TV-Box";
     preferred-width: 1280px;
     preferred-height: 720px;
-    background: #000000;
+    // Läuft ein Video, ist der Hintergrund durchsichtig – darunter malt der Player
+    background: root.video-active ? transparent : #000000;
 
     // Startbildschirm
     in property <[AppInfo]> apps;
@@ -399,6 +400,21 @@ export component AppWindow inherits Window {
     in-out property <int> settings-selected: 0;
     in property <string> settings-status: "";
     callback setting-activate(int);
+
+    // Eingebauter Player
+    in property <bool> video-active: false;
+    in property <bool> video-paused: false;
+    in property <bool> video-loading: false;
+    in property <bool> osd-visible: false;
+    in property <string> video-title: "";
+    in property <string> video-time: "";
+    in property <string> video-remaining: "";
+    in property <float> video-progress: 0;
+    callback player-key(string);
+
+    // Entwicklermodus
+    in property <bool> dev-visible: false;
+    in property <string> dev-text: "";
 
     // Bootanimation
     in-out property <bool> booting: true;
@@ -498,6 +514,11 @@ export component AppWindow inherits Window {
         if (root.booting) {
             return;
         }
+        // Video läuft im eingebauten Player -> Tasten gehen an den Player
+        if (root.video-active) {
+            root.player-key(dir);
+            return;
+        }
         if (root.screen == 1) {
             root.yt-nav(dir);
         } else if (root.screen == 2) {
@@ -511,7 +532,7 @@ export component AppWindow inherits Window {
 
     // ----- Startbildschirm -----
     Rectangle {
-        visible: root.screen == 0;
+        visible: root.screen == 0 && !root.video-active;
         width: parent.width;
         height: parent.height;
 
@@ -586,7 +607,7 @@ export component AppWindow inherits Window {
     }
 
     // ----- YouTube -----
-    if root.screen == 1 : VideoPage {
+    if root.screen == 1 && !root.video-active : VideoPage {
         width: parent.width;
         height: parent.height;
         heading: root.yt-heading;
@@ -602,7 +623,7 @@ export component AppWindow inherits Window {
     }
 
     // ----- Twitch -----
-    if root.screen == 2 : VideoPage {
+    if root.screen == 2 && !root.video-active : VideoPage {
         width: parent.width;
         height: parent.height;
         heading: "Twitch";
@@ -618,12 +639,110 @@ export component AppWindow inherits Window {
     }
 
     // ----- Einstellungen -----
-    if root.screen == 3 : SettingsPage {
+    if root.screen == 3 && !root.video-active : SettingsPage {
         width: parent.width;
         height: parent.height;
         rows: root.settings-items;
         selected: root.settings-selected;
         status: root.settings-status;
+    }
+
+    // ----- Anzeige über dem Video (wie beim Apple TV) -----
+    if root.video-active && (root.osd-visible || root.video-paused || root.video-loading) : Rectangle {
+        width: parent.width;
+        height: parent.height;
+
+        // Dunkler Verlauf unten, damit die Schrift gut lesbar ist
+        Rectangle {
+            y: parent.height - 260px;
+            width: parent.width;
+            height: 260px;
+            background: @linear-gradient(180deg, #00000000 0%, #000000d8 100%);
+        }
+
+        Text {
+            x: 60px;
+            y: parent.height - 170px;
+            width: parent.width - 120px;
+            text: root.video-title;
+            font-size: 32px;
+            font-weight: 700;
+            color: white;
+            overflow: elide;
+        }
+
+        // Fortschrittsbalken
+        Rectangle {
+            x: 60px;
+            y: parent.height - 108px;
+            width: parent.width - 120px;
+            height: 8px;
+            border-radius: 4px;
+            background: #ffffff40;
+            Rectangle {
+                x: 0px;
+                width: parent.width * root.video-progress;
+                height: parent.height;
+                border-radius: 4px;
+                background: white;
+            }
+        }
+
+        Text {
+            x: 60px;
+            y: parent.height - 88px;
+            text: root.video-time;
+            font-size: 18px;
+            color: #ffffffc0;
+        }
+        Text {
+            x: parent.width - 60px - self.width;
+            y: parent.height - 88px;
+            width: self.preferred-width;
+            text: root.video-remaining;
+            font-size: 18px;
+            font-weight: root.video-remaining == "LIVE" ? 800 : 400;
+            color: root.video-remaining == "LIVE" ? #ff453a : #ffffffc0;
+        }
+
+        // Pause- bzw. Lade-Symbol in der Mitte
+        if root.video-paused || root.video-loading : Rectangle {
+            x: (parent.width - 120px) / 2;
+            y: (parent.height - 120px) / 2;
+            width: 120px;
+            height: 120px;
+            border-radius: 60px;
+            background: #00000090;
+            Text {
+                width: parent.width;
+                height: parent.height;
+                text: root.video-loading ? "…" : "❚❚";
+                font-size: 44px;
+                color: white;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    // ----- Entwicklermodus -----
+    if root.dev-visible : Rectangle {
+        x: 16px;
+        y: 16px;
+        width: dev-label.preferred-width + 24px;
+        height: 34px;
+        border-radius: 8px;
+        background: #000000b0;
+        dev-label := Text {
+            x: 12px;
+            width: self.preferred-width;
+            height: parent.height;
+            vertical-alignment: center;
+            text: root.dev-text;
+            font-size: 15px;
+            font-family: "DejaVu Sans Mono";
+            color: #30d158;
+        }
     }
 
     // ----- Bootanimation -----
@@ -755,6 +874,8 @@ export component AppWindow inherits Window {
                 root.nav("ok");
             } else if (event.text == Key.Escape || event.text == Key.Backspace) {
                 root.nav("back");
+            } else if (event.text == " ") {
+                root.nav("playpause");
             } else {
                 return reject;
             }
