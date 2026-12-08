@@ -29,6 +29,8 @@ const YT_FORMAT: &str = "bestvideo[height<=1080][fps<=30][vcodec^=avc1]+bestaudi
 const YT_CACHE_TIME: Duration = Duration::from_secs(30 * 60);
 /// So lange sind vorab ermittelte Video-Adressen gültig (YouTube erlaubt einige Stunden)
 const URL_CACHE_TIME: Duration = Duration::from_secs(2 * 60 * 60);
+/// Mit dieser Version gibt sich die Box bei YouTube als Webseite aus
+const YT_CLIENT_VERSION: &str = "2.20251201.01.00";
 /// Öffentliche Client-ID der Twitch-Webseite (wird auch von yt-dlp und streamlink benutzt)
 const TWITCH_CLIENT_ID: &str = "kimne78kx3ncx6brgo4mv6wki5h1ko";
 const TWITCH_FORMAT: &str = "--ytdl-format=best[height<=1080][fps<=30]/best[height<=720]/best";
@@ -230,8 +232,115 @@ fn mpv_command(_json: &str) {}
 // Inhalte laden (YouTube, Twitch, Vorschaubilder)
 // ---------------------------------------------------------------------------
 
-/// Sucht auf YouTube über yt-dlp (ohne Konto, ohne API-Schlüssel)
+/// Sucht auf YouTube: zuerst direkt (schnell), sonst über yt-dlp (langsam, aber robust)
 fn youtube_search(query: &str) -> Vec<ItemData> {
+    match youtube_search_fast(query) {
+        Some(items) => items,
+        None => youtube_search_ytdlp(query),
+    }
+}
+
+/// Fragt YouTube direkt – über dieselbe interne Schnittstelle ("InnerTube"), die auch die Webseite benutzt.
+/// Kein Python, kein yt-dlp: nur eine einzige Anfrage.
+fn youtube_search_fast(query: &str) -> Option<Vec<ItemData>> {
+    let body = serde_json::json!({
+        "context": {
+            "client": {
+                "clientName": "WEB",
+                "clientVersion": YT_CLIENT_VERSION,
+                "hl": "de",
+                "gl": "DE",
+            }
+        },
+        "query": query,
+    })
+    .to_string();
+
+    let output = Command::new("curl")
+        .args([
+            "-s",
+            "--compressed",
+            "--max-time",
+            "10",
+            "-H",
+            "Content-Type: application/json",
+            "-H",
+            "User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36",
+            "--data-binary",
+        ])
+        .arg(&body)
+        .arg("https://www.youtube.com/youtubei/v1/search?prettyPrint=false")
+        .output()
+        .ok()?;
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+
+    // Alle Videos in der (verschachtelten) Antwort einsammeln
+    let mut renderers = Vec::new();
+    collect_key(&json, "videoRenderer", &mut renderers);
+    let items: Vec<ItemData> = renderers.into_iter().filter_map(video_item).take(20).collect();
+    if items.is_empty() { None } else { Some(items) }
+}
+
+/// Sucht in der JSON-Antwort überall nach einem bestimmten Schlüssel (egal wie tief)
+fn collect_key<'a>(value: &'a serde_json::Value, key: &str, out: &mut Vec<&'a serde_json::Value>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (k, child) in map {
+                if k == key {
+                    out.push(child);
+                } else {
+                    collect_key(child, key, out);
+                }
+            }
+        }
+        serde_json::Value::Array(list) => {
+            for child in list {
+                collect_key(child, key, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// YouTube speichert Texte entweder als "simpleText" oder als Liste von "runs"
+fn text_of(value: Option<&serde_json::Value>) -> String {
+    let Some(value) = value else {
+        return String::new();
+    };
+    if let Some(text) = value.get("simpleText").and_then(|t| t.as_str()) {
+        return text.to_string();
+    }
+    value
+        .get("runs")
+        .and_then(|r| r.as_array())
+        .map(|runs| runs.iter().filter_map(|r| r.get("text").and_then(|t| t.as_str())).collect())
+        .unwrap_or_default()
+}
+
+/// Macht aus einem "videoRenderer" einen Eintrag für die Box
+fn video_item(r: &serde_json::Value) -> Option<ItemData> {
+    let id = r.get("videoId")?.as_str()?;
+    let title = text_of(r.get("title"));
+    let mut channel = text_of(r.get("ownerText"));
+    if channel.is_empty() {
+        channel = text_of(r.get("longBylineText"));
+    }
+    let duration = text_of(r.get("lengthText"));
+    // Ohne Länge ist es meistens ein Livestream
+    let live = duration.is_empty();
+    Some(ItemData {
+        title,
+        subtitle: channel,
+        badge: if live { "LIVE".to_string() } else { duration },
+        live,
+        thumb_url: format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"),
+        thumb_path: PathBuf::from(THUMB_DIR).join(format!("yt-{id}.jpg")),
+        play_url: format!("https://www.youtube.com/watch?v={id}"),
+    })
+}
+
+/// Sucht auf YouTube über yt-dlp (langsame Ersatzlösung)
+fn youtube_search_ytdlp(query: &str) -> Vec<ItemData> {
     let output = Command::new("yt-dlp")
         .args([
             "--flat-playlist",
