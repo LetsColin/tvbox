@@ -407,6 +407,7 @@ export component AppWindow inherits Window {
     callback launch(int);
     callback yt-load(int);
     callback yt-play(int);
+    callback yt-hover(int);
     callback tw-play(int);
 
     property <AppInfo> current: root.apps[root.selected];
@@ -454,6 +455,7 @@ export component AppWindow inherits Window {
                 root.yt-load(root.yt-tab);
             } else if ((dir == "down" || dir == "ok") && root.yt-items.length > 0) {
                 root.yt-tab-focus = false;
+                root.yt-hover(root.yt-selected);
             }
             return;
         }
@@ -463,6 +465,7 @@ export component AppWindow inherits Window {
             root.yt-tab-focus = true;
         } else {
             root.yt-selected = root.grid-move(root.yt-selected, root.yt-items.length, dir);
+            root.yt-hover(root.yt-selected);
         }
     }
 

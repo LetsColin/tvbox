@@ -2,10 +2,11 @@ use std::io::Read;
 use std::net::UdpSocket;
 use std::path::PathBuf;
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use slint::{Color, Image, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 
@@ -22,6 +23,14 @@ const REMOTE_HTML: &str = include_str!("remote.html");
 /// Hier werden Vorschaubilder zwischengespeichert
 const THUMB_DIR: &str = "/tmp/tvbox-thumbs";
 /// Twitch: höchstens 1080p mit 30 fps, sonst 720p
+/// YouTube-Format: H.264 bis 1080p mit 30 fps (das kann die Grafikkarte beschleunigen)
+const YT_FORMAT: &str = "bestvideo[height<=1080][fps<=30][vcodec^=avc1]+bestaudio/best[height<=1080]";
+/// So lange bleiben YouTube-Listen im Zwischenspeicher
+const YT_CACHE_TIME: Duration = Duration::from_secs(30 * 60);
+/// So lange sind vorab ermittelte Video-Adressen gültig (YouTube erlaubt einige Stunden)
+const URL_CACHE_TIME: Duration = Duration::from_secs(2 * 60 * 60);
+/// Öffentliche Client-ID der Twitch-Webseite (wird auch von yt-dlp und streamlink benutzt)
+const TWITCH_CLIENT_ID: &str = "kimne78kx3ncx6brgo4mv6wki5h1ko";
 const TWITCH_FORMAT: &str = "--ytdl-format=best[height<=1080][fps<=30]/best[height<=720]/best";
 /// Das Laufwerk für CDs, DVDs und Blu-rays
 const DISC_DEVICE: &str = "/dev/sr0";
@@ -107,6 +116,14 @@ struct Shared {
     airplay: Player,
     updating: Arc<AtomicBool>,
     shutting_down: Arc<AtomicBool>,
+    /// Zwischenspeicher: Suchbegriff -> (Zeitpunkt, Ergebnisse)
+    yt_cache: Arc<Mutex<HashMap<String, (Instant, Vec<ItemData>)>>>,
+    /// Zwischenspeicher: Video -> (Zeitpunkt, direkte Stream-Adressen)
+    url_cache: Arc<Mutex<HashMap<String, (Instant, Vec<String>)>>>,
+    /// Welches Video gerade ausgewählt ist (für das Vorladen)
+    hover: Arc<AtomicI32>,
+    resolving: Arc<AtomicBool>,
+    tw_updated: Arc<Mutex<Option<Instant>>>,
 }
 
 impl Shared {
@@ -122,6 +139,11 @@ impl Shared {
             airplay: Arc::new(Mutex::new(None)),
             updating: Arc::new(AtomicBool::new(false)),
             shutting_down: Arc::new(AtomicBool::new(false)),
+            yt_cache: Arc::new(Mutex::new(HashMap::new())),
+            url_cache: Arc::new(Mutex::new(HashMap::new())),
+            hover: Arc::new(AtomicI32::new(-1)),
+            resolving: Arc::new(AtomicBool::new(false)),
+            tw_updated: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -272,7 +294,103 @@ fn twitch_channels() -> Vec<String> {
     }
 }
 
-/// Prüft, ob ein Twitch-Kanal gerade live ist
+/// Fragt Twitch in EINER Anfrage, wer von den Kanälen live ist (viel schneller als einzeln)
+fn twitch_status_fast(channels: &[String]) -> Option<Vec<ItemData>> {
+    let list = serde_json::to_string(channels).ok()?;
+    let query = format!(
+        "query{{users(logins:{list}){{login displayName stream{{title viewersCount game{{name}}}}}}}}"
+    );
+    let body = serde_json::json!({ "query": query }).to_string();
+    let output = Command::new("curl")
+        .args(["-s", "--max-time", "10", "-H"])
+        .arg(format!("Client-Id: {TWITCH_CLIENT_ID}"))
+        .args(["-H", "Content-Type: application/json", "--data-binary"])
+        .arg(&body)
+        .arg("https://gql.twitch.tv/gql")
+        .output()
+        .ok()?;
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    let users = json.get("data")?.get("users")?.as_array()?;
+
+    let mut items = Vec::new();
+    for user in users {
+        let Some(login) = user.get("login").and_then(|v| v.as_str()) else {
+            continue; // Kanal gibt es nicht
+        };
+        let name = user.get("displayName").and_then(|v| v.as_str()).unwrap_or(login).to_string();
+        let url = format!("https://www.twitch.tv/{login}");
+        let thumb_path = PathBuf::from(THUMB_DIR).join(format!("tw-{login}.jpg"));
+        let stream = user.get("stream").filter(|s| !s.is_null());
+        items.push(match stream {
+            Some(stream) => {
+                let title = stream.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let viewers = stream.get("viewersCount").and_then(|v| v.as_i64()).unwrap_or(0);
+                let game = stream
+                    .get("game")
+                    .and_then(|g| g.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let subtitle = if game.is_empty() {
+                    format!("{name} · {viewers} Zuschauer")
+                } else {
+                    format!("{name} · {game} · {viewers} Zuschauer")
+                };
+                ItemData {
+                    title: if title.is_empty() { name.clone() } else { title },
+                    subtitle,
+                    badge: "LIVE".to_string(),
+                    live: true,
+                    thumb_url: format!("https://static-cdn.jtvnw.net/previews-ttv/live_user_{login}-440x248.jpg"),
+                    thumb_path,
+                    play_url: url,
+                }
+            }
+            None => ItemData {
+                title: name,
+                subtitle: "Gerade offline".to_string(),
+                badge: "Offline".to_string(),
+                live: false,
+                thumb_url: String::new(),
+                thumb_path,
+                play_url: url,
+            },
+        });
+    }
+    Some(items)
+}
+
+/// Twitch-Status holen: erst schnell, sonst langsam über yt-dlp
+fn fetch_twitch() -> Vec<ItemData> {
+    let channels = twitch_channels();
+    let mut items = match twitch_status_fast(&channels) {
+        Some(items) => items,
+        None => {
+            let handles: Vec<_> = channels
+                .into_iter()
+                .map(|name| thread::spawn(move || check_twitch(&name)))
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        }
+    };
+    // Wer live ist, kommt nach vorne
+    items.sort_by_key(|i| !i.live);
+    download_thumbs(&items);
+    items
+}
+
+/// Hält die Twitch-Liste im Hintergrund aktuell (alle 3 Minuten)
+fn twitch_background(shared: Shared, ui: slint::Weak<AppWindow>) {
+    thread::sleep(Duration::from_secs(5));
+    loop {
+        let generation = shared.tw_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let items = fetch_twitch();
+        *shared.tw_updated.lock().unwrap() = Some(Instant::now());
+        publish(ui.clone(), shared.clone(), items, true, generation);
+        thread::sleep(Duration::from_secs(3 * 60));
+    }
+}
+
+/// Prüft, ob ein Twitch-Kanal gerade live ist (langsame Variante über yt-dlp)
 fn check_twitch(name: &str) -> ItemData {
     let url = format!("https://www.twitch.tv/{name}");
     let output = Command::new("yt-dlp")
@@ -316,7 +434,10 @@ fn check_twitch(name: &str) -> ItemData {
 
 /// Lädt alle Vorschaubilder auf einmal (parallel) mit curl herunter
 fn download_thumbs(items: &[ItemData]) {
-    let list: Vec<&ItemData> = items.iter().filter(|i| !i.thumb_url.is_empty()).collect();
+    let list: Vec<&ItemData> = items
+        .iter()
+        .filter(|i| !i.thumb_url.is_empty() && (i.live || !i.thumb_path.exists()))
+        .collect();
     if list.is_empty() {
         return;
     }
@@ -359,6 +480,13 @@ fn publish(weak: slint::Weak<AppWindow>, shared: Shared, items: Vec<ItemData>, t
         let Some(ui) = weak.upgrade() else {
             return;
         };
+        apply_items(&ui, &shared, items, twitch);
+    });
+}
+
+/// Zeigt Inhalte im Menü an (UI-Thread)
+fn apply_items(ui: &AppWindow, shared: &Shared, items: Vec<ItemData>, twitch: bool) {
+    {
         let model = to_model(&items);
         let empty = items.is_empty();
         if twitch {
@@ -377,23 +505,132 @@ fn publish(weak: slint::Weak<AppWindow>, shared: Shared, items: Vec<ItemData>, t
             });
             *shared.yt_items.lock().unwrap() = items;
         }
-    });
+    }
 }
 
 fn load_youtube(ui: &AppWindow, shared: &Shared, query: String, heading: String) {
     ui.set_yt_heading(heading.into());
+    ui.set_yt_selected(0);
+    let generation = shared.yt_generation.fetch_add(1, Ordering::SeqCst) + 1;
+
+    // Schon im Zwischenspeicher? Dann sofort anzeigen.
+    let cached = shared
+        .yt_cache
+        .lock()
+        .unwrap()
+        .get(&query)
+        .filter(|(time, _)| time.elapsed() < YT_CACHE_TIME)
+        .map(|(_, items)| items.clone());
+    if let Some(items) = cached {
+        apply_items(ui, shared, items, false);
+        return;
+    }
+
     ui.set_yt_status("Lädt …".into());
     ui.set_yt_items(ModelRc::new(VecModel::from(Vec::<MediaItem>::new())));
-    ui.set_yt_selected(0);
     shared.yt_items.lock().unwrap().clear();
 
-    let generation = shared.yt_generation.fetch_add(1, Ordering::SeqCst) + 1;
     let shared = shared.clone();
     let weak = ui.as_weak();
     thread::spawn(move || {
-        let items = youtube_search(&query);
-        download_thumbs(&items);
+        let items = fetch_youtube(&shared, &query);
         publish(weak, shared, items, false, generation);
+    });
+}
+
+/// Sucht auf YouTube, lädt Vorschaubilder und merkt sich das Ergebnis
+fn fetch_youtube(shared: &Shared, query: &str) -> Vec<ItemData> {
+    let items = youtube_search(query);
+    download_thumbs(&items);
+    if !items.is_empty() {
+        shared
+            .yt_cache
+            .lock()
+            .unwrap()
+            .insert(query.to_string(), (Instant::now(), items.clone()));
+    }
+    items
+}
+
+/// Lädt im Hintergrund alle YouTube-Kategorien vor, damit sie sofort da sind
+fn prefetch_youtube(shared: Shared) {
+    thread::sleep(Duration::from_secs(8));
+    loop {
+        for (_, query) in YT_TABS {
+            let fresh = shared
+                .yt_cache
+                .lock()
+                .unwrap()
+                .get(*query)
+                .is_some_and(|(time, _)| time.elapsed() < YT_CACHE_TIME / 2);
+            if !fresh {
+                fetch_youtube(&shared, query);
+            }
+        }
+        thread::sleep(Duration::from_secs(10 * 60));
+    }
+}
+
+/// Ermittelt die direkten Stream-Adressen eines Videos vorab (dann startet es sofort)
+fn resolve_video(shared: &Shared, url: &str) {
+    let fresh = shared
+        .url_cache
+        .lock()
+        .unwrap()
+        .get(url)
+        .is_some_and(|(time, _)| time.elapsed() < URL_CACHE_TIME);
+    if fresh || shared.resolving.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let output = Command::new("yt-dlp")
+        .args(["--no-warnings", "-f", YT_FORMAT, "-g", url])
+        .output();
+    shared.resolving.store(false, Ordering::SeqCst);
+    if let Ok(o) = output {
+        if o.status.success() {
+            let urls: Vec<String> = String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| l.starts_with("http"))
+                .collect();
+            if !urls.is_empty() {
+                shared.url_cache.lock().unwrap().insert(url.to_string(), (Instant::now(), urls));
+            }
+        }
+    }
+}
+
+/// Spielt ein YouTube-Video ab – vorab ermittelt sofort, sonst ganz normal über yt-dlp
+fn play_youtube(shared: &Shared, item: &ItemData) {
+    let cached = shared
+        .url_cache
+        .lock()
+        .unwrap()
+        .get(&item.play_url)
+        .filter(|(time, _)| time.elapsed() < URL_CACHE_TIME)
+        .map(|(_, urls)| urls.clone());
+
+    let Some(urls) = cached else {
+        start_mpv(&shared.player, &[item.play_url.clone()]);
+        return;
+    };
+
+    let mut args = vec![format!("--force-media-title={}", item.title)];
+    if urls.len() >= 2 {
+        args.push(format!("--audio-file={}", urls[1]));
+    }
+    args.push(urls[0].clone());
+    start_mpv(&shared.player, &args);
+
+    // Falls die direkte Adresse doch nicht klappt: normal über yt-dlp nochmal versuchen
+    let shared = shared.clone();
+    let url = item.play_url.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_secs(4));
+        if !player_running(&shared.player) {
+            shared.url_cache.lock().unwrap().remove(&url);
+            start_mpv(&shared.player, &[url]);
+        }
     });
 }
 
@@ -404,19 +641,22 @@ fn load_twitch(ui: &AppWindow, shared: &Shared) {
         SharedString::new()
     });
 
+    // Gerade erst aktualisiert? Dann reicht die vorhandene Liste.
+    let recent = shared
+        .tw_updated
+        .lock()
+        .unwrap()
+        .is_some_and(|time| time.elapsed() < Duration::from_secs(60));
+    if recent {
+        return;
+    }
+
     let generation = shared.tw_generation.fetch_add(1, Ordering::SeqCst) + 1;
     let shared = shared.clone();
     let weak = ui.as_weak();
     thread::spawn(move || {
-        // Alle Kanäle gleichzeitig prüfen
-        let handles: Vec<_> = twitch_channels()
-            .into_iter()
-            .map(|name| thread::spawn(move || check_twitch(&name)))
-            .collect();
-        let mut items: Vec<ItemData> = handles.into_iter().filter_map(|h| h.join().ok()).collect();
-        // Wer live ist, kommt nach vorne
-        items.sort_by_key(|i| !i.live);
-        download_thumbs(&items);
+        let items = fetch_twitch();
+        *shared.tw_updated.lock().unwrap() = Some(Instant::now());
         publish(weak, shared, items, true, generation);
     });
 }
@@ -1354,11 +1594,41 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let shared = shared.clone();
         ui.on_yt_play(move |index| {
-            let url = shared.yt_items.lock().unwrap().get(index as usize).map(|it| it.play_url.clone());
-            if let Some(url) = url {
-                start_mpv(&shared.player, &[url]);
+            let item = shared.yt_items.lock().unwrap().get(index as usize).cloned();
+            if let Some(item) = item {
+                play_youtube(&shared, &item);
             }
         });
+    }
+
+    // YouTube: Video ausgewählt -> nach kurzem Verweilen schon mal vorladen
+    {
+        let shared = shared.clone();
+        ui.on_yt_hover(move |index| {
+            shared.hover.store(index, Ordering::SeqCst);
+            let shared = shared.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(900));
+                if shared.hover.load(Ordering::SeqCst) != index {
+                    return; // inzwischen weitergeblättert
+                }
+                let url = shared.yt_items.lock().unwrap().get(index as usize).map(|it| it.play_url.clone());
+                if let Some(url) = url {
+                    resolve_video(&shared, &url);
+                }
+            });
+        });
+    }
+
+    // Inhalte im Hintergrund vorladen
+    {
+        let shared = shared.clone();
+        thread::spawn(move || prefetch_youtube(shared));
+    }
+    {
+        let shared = shared.clone();
+        let weak = ui.as_weak();
+        thread::spawn(move || twitch_background(shared, weak));
     }
 
     // Twitch: Stream abspielen

@@ -4744,6 +4744,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "libc",
+ "serde_json",
  "slint",
  "slint-build",
  "tiny_http",
