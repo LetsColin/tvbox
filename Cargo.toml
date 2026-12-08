@@ -17,3 +17,9 @@ libc = "0.2"
 
 [build-dependencies]
 slint-build = "1.19.1"
+
+# Optimierungen für die fertige Version (Box)
+[profile.release]
+opt-level = 3
+lto = "thin"   # optimiert über alle Bibliotheken hinweg
+strip = true   # entfernt Debug-Infos: kleinere Datei, lädt schneller von der Festplatte
